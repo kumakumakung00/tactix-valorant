@@ -9,6 +9,7 @@ import { StrategyPanel } from './components/StrategyPanel';
 import { TacticalBoard } from './components/TacticalBoard';
 import { TeamLineupBar } from './components/TeamLineupBar';
 import {
+  CURRENT_COORD_VERSION,
   FALLBACK_AGENTS,
   FALLBACK_MAPS,
   PRESET_SEEDS,
@@ -226,7 +227,21 @@ export default function App() {
       (s) => s.mapId === activeMap.id && s.side === state.side
     ).map((seed) => {
       const override = state.presetOverrides[seed.id];
-      return override ?? buildPlayFromPreset(seed, activeMap);
+      const fresh = buildPlayFromPreset(seed, activeMap);
+      if (!override) return fresh;
+      if ((override.coordVersion ?? 1) < CURRENT_COORD_VERSION) {
+        return {
+          ...fresh,
+          name: override.name || fresh.name,
+          roundType: override.roundType ?? fresh.roundType,
+          steps: override.steps?.length ? override.steps : fresh.steps,
+          assignments: override.assignments ?? fresh.assignments,
+          notes: override.notes ?? fresh.notes,
+          updatedAt: override.updatedAt ?? 0,
+          coordVersion: CURRENT_COORD_VERSION,
+        };
+      }
+      return override;
     });
 
     const customs = state.customPlays.filter(
@@ -275,33 +290,59 @@ export default function App() {
   }, [activePlay.id]);
 
   const savePlayUpdate = useCallback((updated: StrategyPlay) => {
+    const versionedUpdated: StrategyPlay = {
+      ...updated,
+      coordVersion: CURRENT_COORD_VERSION,
+    };
     setState((prev) => {
-      if (updated.isPreset) {
+      if (versionedUpdated.isPreset) {
         return {
           ...prev,
           presetOverrides: {
             ...prev.presetOverrides,
-            [updated.id]: updated,
+            [versionedUpdated.id]: versionedUpdated,
           },
         };
       }
       return {
         ...prev,
-        customPlays: prev.customPlays.map((p) => (p.id === updated.id ? updated : p)),
+        customPlays: prev.customPlays.map((p) =>
+          p.id === versionedUpdated.id ? versionedUpdated : p
+        ),
       };
     });
   }, []);
 
   const handleUpdateElements = useCallback(
-    (nextElements: BoardElements, recordHistory = true) => {
+    (
+      nextElements: BoardElements,
+      recordHistory = true,
+      historySnapshot?: BoardElements
+    ) => {
       if (recordHistory) {
-        setHistoryPast((past) => [...past.slice(-24), activePlay.elements]);
+        setHistoryPast((past) => [
+          ...past.slice(-24),
+          historySnapshot ?? activePlay.elements,
+        ]);
         setHistoryFuture([]);
       }
       savePlayUpdate({
         ...activePlay,
         elements: nextElements,
         updatedAt: Date.now(),
+        coordVersion: CURRENT_COORD_VERSION,
+      });
+    },
+    [activePlay, savePlayUpdate]
+  );
+
+  const handleSavePlayCoords = useCallback(
+    (elements: BoardElements) => {
+      savePlayUpdate({
+        ...activePlay,
+        elements,
+        updatedAt: Date.now(),
+        coordVersion: CURRENT_COORD_VERSION,
       });
     },
     [activePlay, savePlayUpdate]
@@ -488,6 +529,7 @@ export default function App() {
                 onDeletePlay={handleDeletePlay}
                 onResetPreset={handleResetPreset}
                 onUpdateElements={handleUpdateElements}
+                onSavePlayCoords={handleSavePlayCoords}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
                 onToggleCallouts={() =>

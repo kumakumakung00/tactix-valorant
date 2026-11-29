@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bomb,
+  Check,
   ChevronDown,
   Compass,
   Eye,
   Flame,
   Hand,
+  Magnet,
   MapPin,
   Maximize2,
   Minimize2,
@@ -16,6 +18,7 @@ import {
   RotateCcw,
   RotateCw,
   Route,
+  Save,
   Shield,
   Sparkles,
   Swords,
@@ -59,7 +62,12 @@ interface TacticalBoardProps {
   onCreatePlay: () => void;
   onDeletePlay: (playId: string) => void;
   onResetPreset: (playId: string) => void;
-  onUpdateElements: (elements: BoardElements, recordHistory?: boolean) => void;
+  onUpdateElements: (
+    elements: BoardElements,
+    recordHistory?: boolean,
+    historySnapshot?: BoardElements
+  ) => void;
+  onSavePlayCoords?: (elements: BoardElements) => void;
   onUndo: () => void;
   onRedo: () => void;
   onToggleCallouts: () => void;
@@ -99,6 +107,12 @@ function clampCoord(v: number): number {
   return Math.min(98, Math.max(2, Number(v.toFixed(1))));
 }
 
+function applySnapCoord(v: number, snap: boolean, step = 0.5): number {
+  const clamped = Math.min(98, Math.max(2, v));
+  if (!snap) return Number(clamped.toFixed(1));
+  return Number((Math.round(clamped / step) * step).toFixed(1));
+}
+
 function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -122,6 +136,7 @@ export function TacticalBoard({
   onDeletePlay,
   onResetPreset,
   onUpdateElements,
+  onSavePlayCoords,
   onUndo,
   onRedo,
   onToggleCallouts,
@@ -158,9 +173,17 @@ export function TacticalBoard({
   // Freehand drawing state
   const [draftFreehand, setDraftFreehand] = useState<{ x: number; y: number }[] | null>(null);
 
-  // Dragging marker state
+  // Dragging marker state (60fps local preview before commit on pointerup)
   const [draggingMarkerId, setDraggingMarkerId] = useState<string | null>(null);
+  const [dragPreview, setDragPreview] = useState<{ id: string; x: number; y: number } | null>(null);
+  const dragPreviewRef = useRef<{ id: string; x: number; y: number } | null>(null);
   const dragInitialElementsRef = useRef<BoardElements | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+
+  // Snap & Save Coordinate Tuning state
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [hasUnsavedCoordEdits, setHasUnsavedCoordEdits] = useState(false);
+  const [coordSavedToast, setCoordSavedToast] = useState(false);
 
   // Selected marker for quick label edit or delete
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
@@ -170,6 +193,7 @@ export function TacticalBoard({
   const stageRef = useRef<HTMLDivElement>(null);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const mapMenuRef = useRef<HTMLDivElement>(null);
+  const savedToastTimerRef = useRef<number | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -204,7 +228,21 @@ export function TacticalBoard({
   useEffect(() => {
     setSelectedMarkerId(null);
     setDraftRoute([]);
+    setDraggingMarkerId(null);
+    setDragPreview(null);
+    dragPreviewRef.current = null;
+    dragInitialElementsRef.current = null;
+    setHasUnsavedCoordEdits(false);
+    setCoordSavedToast(false);
   }, [activePlay.id]);
+
+  useEffect(() => {
+    return () => {
+      if (savedToastTimerRef.current !== null) {
+        window.clearTimeout(savedToastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!mapMenuOpen) return;
@@ -233,7 +271,7 @@ export function TacticalBoard({
     return best;
   }, [cursorPt, activeMap.callouts]);
 
-  const getBoardPercent = useCallback((clientX: number, clientY: number) => {
+  const getBoardPercent = useCallback((clientX: number, clientY: number, useSnap = false) => {
     const el = boardRef.current;
     if (!el) return { x: 50, y: 50 };
     const rect = el.getBoundingClientRect();
@@ -245,7 +283,10 @@ export function TacticalBoard({
     const sin = Math.sin(rad);
     const x = (sx * cos + sy * sin + 0.5) * 100;
     const y = (-sx * sin + sy * cos + 0.5) * 100;
-    return { x: clampCoord(x), y: clampCoord(y) };
+    return {
+      x: applySnapCoord(x, useSnap),
+      y: applySnapCoord(y, useSnap),
+    };
   }, []);
 
   const commitDraftRoute = useCallback(
@@ -303,6 +344,34 @@ export function TacticalBoard({
         e.preventDefault();
         if (e.shiftKey) onRedo();
         else onUndo();
+      } else if (
+        selectedMarkerId &&
+        (e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight')
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.2 : 0.5;
+        const rad = (rotationRef.current * Math.PI) / 180;
+        const screenDx = e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
+        const screenDy = e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
+        const dx = screenDx * Math.cos(rad) + screenDy * Math.sin(rad);
+        const dy = -screenDx * Math.sin(rad) + screenDy * Math.cos(rad);
+        const nextElements: BoardElements = {
+          ...activePlay.elements,
+          markers: activePlay.elements.markers.map((m) =>
+            m.id === selectedMarkerId
+              ? {
+                  ...m,
+                  x: clampCoord(m.x + dx),
+                  y: clampCoord(m.y + dy),
+                }
+              : m
+          ),
+        };
+        onUpdateElements(nextElements, true);
+        setHasUnsavedCoordEdits(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -324,6 +393,53 @@ export function TacticalBoard({
     selectedMarkerId,
   ]);
 
+  const handleSaveCurrentCoords = useCallback(() => {
+    const committedElements = dragPreviewRef.current
+      ? {
+          ...activePlay.elements,
+          markers: activePlay.elements.markers.map((m) =>
+            m.id === dragPreviewRef.current!.id
+              ? { ...m, x: dragPreviewRef.current!.x, y: dragPreviewRef.current!.y }
+              : m
+          ),
+        }
+      : activePlay.elements;
+
+    if (onSavePlayCoords) {
+      onSavePlayCoords(committedElements);
+    } else {
+      onUpdateElements(committedElements, false);
+    }
+    setHasUnsavedCoordEdits(false);
+    setCoordSavedToast(true);
+    if (savedToastTimerRef.current !== null) {
+      window.clearTimeout(savedToastTimerRef.current);
+    }
+    savedToastTimerRef.current = window.setTimeout(() => {
+      setCoordSavedToast(false);
+    }, 2200);
+  }, [activePlay.elements, onSavePlayCoords, onUpdateElements]);
+
+  const startMarkerDrag = useCallback(
+    (ev: React.PointerEvent, marker: BoardMarker, defaultLabel?: string) => {
+      ev.stopPropagation();
+      dragInitialElementsRef.current = activePlay.elements;
+      activePointerIdRef.current = ev.pointerId;
+      try {
+        stageRef.current?.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic events
+      }
+      const initialPreview = { id: marker.id, x: marker.x, y: marker.y };
+      dragPreviewRef.current = initialPreview;
+      setDragPreview(initialPreview);
+      setDraggingMarkerId(marker.id);
+      setSelectedMarkerId(marker.id);
+      setPinLabelDraft(marker.label ?? defaultLabel ?? '');
+    },
+    [activePlay.elements]
+  );
+
   const handlePointerDownBoard = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 1 || panMode) {
       e.preventDefault();
@@ -332,7 +448,8 @@ export function TacticalBoard({
       return;
     }
 
-    const pt = getBoardPercent(e.clientX, e.clientY);
+    const useSnap = snapEnabled && !e.altKey;
+    const pt = getBoardPercent(e.clientX, e.clientY, useSnap);
 
     // Pending agent placement mode takes priority
     if (pendingAgentPlace) {
@@ -352,6 +469,7 @@ export function TacticalBoard({
       });
       onCancelPendingAgent();
       setSelectedMarkerId(newMarker.id);
+      setHasUnsavedCoordEdits(true);
       return;
     }
 
@@ -375,6 +493,7 @@ export function TacticalBoard({
       onCancelPendingAbility?.();
       setSelectedMarkerId(newMarker.id);
       setPinLabelDraft(newMarker.label ?? '');
+      setHasUnsavedCoordEdits(true);
       return;
     }
 
@@ -410,6 +529,7 @@ export function TacticalBoard({
       });
       setSelectedMarkerId(newMarker.id);
       setPinLabelDraft(newMarker.label ?? '');
+      setHasUnsavedCoordEdits(true);
       return;
     }
 
@@ -426,19 +546,14 @@ export function TacticalBoard({
       return;
     }
 
-    const pt = getBoardPercent(e.clientX, e.clientY);
+    const useSnap = snapEnabled && !e.altKey;
+    const pt = getBoardPercent(e.clientX, e.clientY, draggingMarkerId ? useSnap : false);
     setCursorPt(pt);
 
     if (draggingMarkerId) {
-      onUpdateElements(
-        {
-          ...activePlay.elements,
-          markers: activePlay.elements.markers.map((m) =>
-            m.id === draggingMarkerId ? { ...m, x: pt.x, y: pt.y } : m
-          ),
-        },
-        false
-      );
+      const nextPreview = { id: draggingMarkerId, x: pt.x, y: pt.y };
+      dragPreviewRef.current = nextPreview;
+      setDragPreview(nextPreview);
       return;
     }
 
@@ -451,17 +566,48 @@ export function TacticalBoard({
   };
 
   const handlePointerUpBoard = () => {
+    if (activePointerIdRef.current !== null) {
+      try {
+        if (stageRef.current?.hasPointerCapture(activePointerIdRef.current)) {
+          stageRef.current.releasePointerCapture(activePointerIdRef.current);
+        }
+      } catch {
+        // Ignore release errors
+      }
+      activePointerIdRef.current = null;
+    }
+
     if (isPanning) {
       setIsPanning(false);
       panStartRef.current = null;
     }
 
     if (draggingMarkerId) {
+      const finalPreview = dragPreviewRef.current;
+      const initialSnapshot = dragInitialElementsRef.current;
       setDraggingMarkerId(null);
-      // Commit final position into undo stack by triggering history save
-      if (dragInitialElementsRef.current) {
-        onUpdateElements(activePlay.elements, true);
-        dragInitialElementsRef.current = null;
+      setDragPreview(null);
+      dragPreviewRef.current = null;
+      dragInitialElementsRef.current = null;
+
+      if (finalPreview && initialSnapshot) {
+        const orig = initialSnapshot.markers.find((m) => m.id === finalPreview.id);
+        const moved =
+          orig &&
+          (Math.abs(orig.x - finalPreview.x) >= 0.05 ||
+            Math.abs(orig.y - finalPreview.y) >= 0.05);
+        if (moved) {
+          const committedElements: BoardElements = {
+            ...initialSnapshot,
+            markers: initialSnapshot.markers.map((m) =>
+              m.id === finalPreview.id
+                ? { ...m, x: finalPreview.x, y: finalPreview.y }
+                : m
+            ),
+          };
+          onUpdateElements(committedElements, true, initialSnapshot);
+          setHasUnsavedCoordEdits(true);
+        }
       }
     }
 
@@ -805,7 +951,11 @@ export function TacticalBoard({
                 {isCurrent && p.isPreset && (
                   <button
                     type="button"
-                    onClick={() => onResetPreset(p.id)}
+                    onClick={() => {
+                      onResetPreset(p.id);
+                      setHasUnsavedCoordEdits(false);
+                      setCoordSavedToast(false);
+                    }}
                     title="รีเซ็ตแผนต้นฉบับ"
                     aria-label="รีเซ็ตแผนต้นฉบับ"
                     className="border border-l-0 border-[#263145] bg-[#171E2B] px-1.5 py-1 text-[#94A3B8] hover:text-[#FBBF24]"
@@ -877,6 +1027,41 @@ export function TacticalBoard({
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">
+          <button
+            type="button"
+            onClick={() => setSnapEnabled((s) => !s)}
+            aria-pressed={snapEnabled}
+            title="เปิด/ปิด Snap พิกัด 0.5% (กด Alt ค้างขณะลากเพื่อปล่อยอิสระ)"
+            className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              snapEnabled
+                ? 'border-[#34D399]/50 bg-[#34D399]/12 text-[#34D399]'
+                : 'border-[#263145] bg-[#171E2B] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            <Magnet className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline">Snap</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSaveCurrentCoords}
+            title="บันทึกพิกัดหมุดและเส้นทางทั้งหมดลงในแผนนี้"
+            className={`flex items-center gap-1 border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              coordSavedToast
+                ? 'border-[#34D399] bg-[#34D399]/20 text-[#34D399]'
+                : hasUnsavedCoordEdits
+                ? 'border-[#FBBF24] bg-[#FBBF24]/18 text-[#FDE68A] hover:bg-[#FBBF24]/28'
+                : 'border-[#263145] bg-[#171E2B] text-[#CBD5E1] hover:border-[#34D399]/60 hover:text-[#34D399]'
+            }`}
+          >
+            {coordSavedToast ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            <span>{coordSavedToast ? 'บันทึกแล้ว' : 'บันทึกพิกัดลงแผนนี้'}</span>
+          </button>
+
           <button
             type="button"
             onClick={onToggleCallouts}
@@ -1080,8 +1265,8 @@ export function TacticalBoard({
               )}
             </div>
           ) : selectedMarker ? (
-            <div className="flex w-full items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[#94A3B8]">ป้ายกำกับหมุด:</span>
                 <input
                   type="text"
@@ -1093,8 +1278,27 @@ export function TacticalBoard({
                   placeholder="ระบุชื่อจุดหรือคำสั่ง..."
                   className="border border-[#263145] bg-[#0B0E14] px-2 py-0.5 text-xs text-[#F1F5F9] focus:border-[#FF4655] focus:outline-none"
                 />
+                <span className="border border-[#263145] bg-[#0B0E14] px-2 py-0.5 font-mono-tabular text-[11px] text-[#22D3EE]">
+                  X {(dragPreview?.id === selectedMarker.id ? dragPreview.x : selectedMarker.x).toFixed(1)} · Y{' '}
+                  {(dragPreview?.id === selectedMarker.id ? dragPreview.y : selectedMarker.y).toFixed(1)}
+                </span>
+                <span className="hidden text-[11px] text-[#64748B] md:inline">
+                  ลากวางหรือกดลูกศรเพื่อจูนพิกัด
+                </span>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveCurrentCoords}
+                  className="flex items-center gap-1 border border-[#34D399]/50 bg-[#34D399]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#34D399] hover:bg-[#34D399] hover:text-[#0B0E14]"
+                >
+                  {coordSavedToast ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Save className="h-3 w-3" />
+                  )}
+                  {coordSavedToast ? 'บันทึกแล้ว' : 'บันทึกพิกัดลงแผนนี้'}
+                </button>
                 <button
                   type="button"
                   onClick={() => handleDeleteMarker(selectedMarker.id)}
@@ -1123,9 +1327,12 @@ export function TacticalBoard({
         onPointerDown={handlePointerDownBoard}
         onPointerMove={handlePointerMoveBoard}
         onPointerUp={handlePointerUpBoard}
+        onPointerCancel={handlePointerUpBoard}
         onPointerLeave={() => {
           setCursorPt(null);
-          handlePointerUpBoard();
+          if (!draggingMarkerId) {
+            handlePointerUpBoard();
+          }
         }}
         onDoubleClick={handleDoubleClickBoard}
         className="relative flex min-h-0 flex-1 touch-none select-none items-center justify-center overflow-hidden bg-[#0B0E14]"
@@ -1459,42 +1666,73 @@ export function TacticalBoard({
                 />
               )}
 
+              {/* Utility Radius Rings (Molly & Recon) in SVG for exact corridor scale */}
+              {activePlay.elements.markers
+                .filter((m) => m.kind === 'molly' || m.kind === 'recon')
+                .map((m) => {
+                  const pos =
+                    dragPreview && dragPreview.id === m.id
+                      ? { x: dragPreview.x, y: dragPreview.y }
+                      : { x: m.x, y: m.y };
+                  const isMolly = m.kind === 'molly';
+                  return (
+                    <circle
+                      key={`${m.id}-ring`}
+                      cx={pos.x}
+                      cy={pos.y}
+                      r={isMolly ? '1.9' : '2.8'}
+                      fill={isMolly ? 'rgba(251, 113, 133, 0.16)' : 'rgba(250, 204, 21, 0.09)'}
+                      stroke={isMolly ? '#FB7185' : '#FACC15'}
+                      strokeWidth="0.22"
+                      strokeDasharray={isMolly ? '0.7 0.4' : '0.9 0.5'}
+                      className="pointer-events-none"
+                    />
+                  );
+                })}
+
               {/* Smoke Markers in SVG */}
               {activePlay.elements.markers
                 .filter((m) => m.kind === 'smoke')
                 .map((m) => {
                   smokeNumber += 1;
                   const isSel = selectedMarkerId === m.id;
+                  const pos =
+                    dragPreview && dragPreview.id === m.id
+                      ? { x: dragPreview.x, y: dragPreview.y }
+                      : { x: m.x, y: m.y };
+                  const canDragMarker =
+                    !panMode &&
+                    !pendingAgentPlace &&
+                    !pendingAbilityPlace &&
+                    tool !== 'route' &&
+                    tool !== 'freehand';
                   return (
                     <g
                       key={m.id}
-                      className="cursor-move"
+                      className={canDragMarker ? 'cursor-grab active:cursor-grabbing' : ''}
                       onPointerDown={(ev) => {
-                        if (tool !== 'select' && tool !== 'smoke') return;
-                        ev.stopPropagation();
-                        dragInitialElementsRef.current = activePlay.elements;
-                        setDraggingMarkerId(m.id);
-                        setSelectedMarkerId(m.id);
-                        setPinLabelDraft(m.label ?? '');
+                        if (!canDragMarker) return;
+                        startMarkerDrag(ev, m);
                       }}
                     >
+                      <circle cx={pos.x} cy={pos.y} r="3.2" fill="transparent" />
                       <circle
-                        cx={m.x}
-                        cy={m.y}
-                        r="3.8"
+                        cx={pos.x}
+                        cy={pos.y}
+                        r="2.45"
                         fill="url(#smoke-grad)"
                         stroke={isSel ? '#FFFFFF' : '#A855F7'}
-                        strokeWidth={isSel ? '0.55' : '0.35'}
+                        strokeWidth={isSel ? '0.45' : '0.3'}
                       />
                       <text
-                        x={m.x}
-                        y={m.y}
+                        x={pos.x}
+                        y={pos.y}
                         textAnchor="middle"
                         dominantBaseline="central"
                         fill="#FFFFFF"
-                        fontSize="2.4"
+                        fontSize="1.65"
                         className="pointer-events-none font-display font-bold"
-                        style={counterRotateSvg(m.x, m.y)}
+                        style={counterRotateSvg(pos.x, pos.y)}
                       >
                         {smokeNumber}
                       </text>
@@ -1508,6 +1746,17 @@ export function TacticalBoard({
               .filter((m) => m.kind !== 'smoke')
               .map((m) => {
                 const isSel = selectedMarkerId === m.id;
+                const isDraggingThis = draggingMarkerId === m.id;
+                const pos =
+                  dragPreview && dragPreview.id === m.id
+                    ? { x: dragPreview.x, y: dragPreview.y }
+                    : { x: m.x, y: m.y };
+                const canDragMarker =
+                  !panMode &&
+                  !pendingAgentPlace &&
+                  !pendingAbilityPlace &&
+                  tool !== 'route' &&
+                  tool !== 'freehand';
                 const ag = m.agentId ? agentById.get(m.agentId) : undefined;
 
                 if (m.kind === 'agent' && ag) {
@@ -1516,19 +1765,25 @@ export function TacticalBoard({
                     <div
                       key={m.id}
                       onPointerDown={(ev) => {
-                        if (panMode) return;
-                        ev.stopPropagation();
-                        dragInitialElementsRef.current = activePlay.elements;
-                        setDraggingMarkerId(m.id);
-                        setSelectedMarkerId(m.id);
-                        setPinLabelDraft(m.label ?? ag.name);
+                        if (!canDragMarker) return;
+                        startMarkerDrag(ev, m, ag.name);
                       }}
-                      style={{ left: `${m.x}%`, top: `${m.y}%`, ...counterRotateHtml }}
-                      className="absolute -translate-x-1/2 -translate-y-1/2 cursor-move"
+                      style={{
+                        left: `${pos.x}%`,
+                        top: `${pos.y}%`,
+                        ...counterRotateHtml,
+                      }}
+                      className={`absolute -translate-x-1/2 -translate-y-1/2 ${
+                        isDraggingThis
+                          ? 'z-30 cursor-grabbing scale-110'
+                          : canDragMarker
+                          ? 'cursor-grab'
+                          : ''
+                      }`}
                       title={`${ag.name} (${m.team === 'enemy' ? 'ศัตรู' : 'ทีมเรา'})`}
                     >
                       <div
-                        className={`flex h-7 w-7 items-center justify-center overflow-hidden rounded-full border-2 bg-[#111620] shadow-lg ${borderCol} ${
+                        className={`flex h-6 w-6 items-center justify-center overflow-hidden rounded-full border-[1.5px] bg-[#111620] shadow-lg ${borderCol} ${
                           isSel ? 'ring-2 ring-white' : ''
                         }`}
                       >
@@ -1540,7 +1795,7 @@ export function TacticalBoard({
                             className="h-full w-full object-cover pointer-events-none"
                           />
                         ) : (
-                          <span className="font-display text-[10px] font-bold text-white">
+                          <span className="font-display text-[9px] font-bold text-white">
                             {ag.name.slice(0, 2).toUpperCase()}
                           </span>
                         )}
@@ -1568,18 +1823,24 @@ export function TacticalBoard({
                   <div
                     key={m.id}
                     onPointerDown={(ev) => {
-                      if (panMode) return;
-                      ev.stopPropagation();
-                      dragInitialElementsRef.current = activePlay.elements;
-                      setDraggingMarkerId(m.id);
-                      setSelectedMarkerId(m.id);
-                      setPinLabelDraft(m.label ?? '');
+                      if (!canDragMarker) return;
+                      startMarkerDrag(ev, m);
                     }}
-                    style={{ left: `${m.x}%`, top: `${m.y}%`, ...counterRotateHtml }}
-                    className="absolute -translate-x-1/2 -translate-y-1/2 cursor-move flex flex-col items-center"
+                    style={{
+                      left: `${pos.x}%`,
+                      top: `${pos.y}%`,
+                      ...counterRotateHtml,
+                    }}
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center ${
+                      isDraggingThis
+                        ? 'z-30 cursor-grabbing scale-110'
+                        : canDragMarker
+                        ? 'cursor-grab'
+                        : ''
+                    }`}
                   >
                     <div
-                      className={`flex h-6 w-6 items-center justify-center rounded-full border bg-[#111620]/95 shadow-md ${cfg.ring} ${
+                      className={`flex h-5 w-5 items-center justify-center rounded-full border bg-[#111620]/95 shadow-md ${cfg.ring} ${
                         isSel ? 'ring-2 ring-white' : ''
                       }`}
                     >
@@ -1588,14 +1849,14 @@ export function TacticalBoard({
                           src={m.abilityIcon}
                           alt={m.abilityName ?? m.label ?? m.kind}
                           referrerPolicy="no-referrer"
-                          className="h-4 w-4 object-contain pointer-events-none"
+                          className="h-3.5 w-3.5 object-contain pointer-events-none"
                         />
                       ) : (
-                        <Icon className={`h-3.5 w-3.5 ${cfg.color}`} />
+                        <Icon className={`h-3 w-3 ${cfg.color}`} />
                       )}
                     </div>
                     {m.label && (
-                      <span className="mt-0.5 whitespace-nowrap border border-[#263145] bg-[#0B0E14]/90 px-1 py-0 text-[9px] font-medium text-[#F1F5F9]">
+                      <span className="pointer-events-none mt-0.5 max-w-[88px] truncate whitespace-nowrap border border-[#263145]/90 bg-[#0B0E14]/90 px-1 py-0 text-[8px] leading-tight font-medium text-[#F1F5F9]">
                         {m.label}
                       </span>
                     )}

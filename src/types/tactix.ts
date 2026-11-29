@@ -153,6 +153,7 @@ export interface StrategyPlay {
   assignments: Record<string, string>; // slotIndex ("0".."4") -> duty string
   notes: string;
   updatedAt: number;
+  coordVersion?: number;
 }
 
 export interface PresetPlanSeed {

@@ -244,13 +244,13 @@ export async function renderTacticalBoardPng(
       ctx.save();
       ctx.fillStyle = 'rgba(168, 85, 247, 0.36)';
       ctx.strokeStyle = '#A855F7';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
-      ctx.arc(pos.x, pos.y, 34, 0, Math.PI * 2);
+      ctx.arc(pos.x, pos.y, 22, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 18px "Chakra Petch", sans-serif';
+      ctx.font = 'bold 14px "Chakra Petch", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(smokeIdx), pos.x, pos.y);
@@ -261,36 +261,49 @@ export async function renderTacticalBoardPng(
       ctx.save();
       ctx.fillStyle = '#111620';
       ctx.strokeStyle = teamColor;
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
-      ctx.arc(pos.x, pos.y, 18, 0, Math.PI * 2);
+      ctx.arc(pos.x, pos.y, 15, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#F8FAFC';
-      ctx.font = 'bold 12px "Chakra Petch", sans-serif';
+      ctx.font = 'bold 10px "Chakra Petch", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText((ag?.name ?? 'AG').slice(0, 3).toUpperCase(), pos.x, pos.y);
       ctx.restore();
     } else {
       const col = MARKER_COLORS[m.kind] ?? '#E2E8F0';
+      if (m.kind === 'molly' || m.kind === 'recon') {
+        ctx.save();
+        ctx.fillStyle =
+          m.kind === 'molly' ? 'rgba(251, 113, 133, 0.16)' : 'rgba(250, 204, 21, 0.10)';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, m.kind === 'molly' ? 17 : 25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.save();
       ctx.fillStyle = '#111620';
       ctx.strokeStyle = col;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(pos.x, pos.y, 15, 0, Math.PI * 2);
+      ctx.arc(pos.x, pos.y, 12, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = col;
-      ctx.font = 'bold 10px "JetBrains Mono", monospace';
+      ctx.font = 'bold 9px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(MARKER_SHORT[m.kind] ?? 'PT', pos.x, pos.y);
       if (m.label) {
-        ctx.font = '600 12px "Anuphan", sans-serif';
+        ctx.font = '600 11px "Anuphan", sans-serif';
         ctx.fillStyle = '#F8FAFC';
-        ctx.fillText(m.label, pos.x, pos.y + 24);
+        ctx.fillText(m.label, pos.x, pos.y + 20);
       }
       ctx.restore();
     }

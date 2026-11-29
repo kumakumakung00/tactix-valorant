@@ -166,22 +166,27 @@ export async function fetchValorantAssets(): Promise<ValorantAssetsPayload> {
         ? ['A', 'B', 'C']
         : ['A', 'B'];
 
-      const computedCallouts: MapCallout[] = (rm.callouts ?? []).map((c) => {
-        const superShort = c.superRegionName
-          .replace(' Side', '')
-          .replace('Attacker', 'Atk')
-          .replace('Defender', 'Def');
-        const key = `${superShort} ${c.regionName}`.trim();
-        const x = Number(((c.location.y * rm.xMultiplier + rm.xScalarToAdd) * 100).toFixed(1));
-        const y = Number(((c.location.x * rm.yMultiplier + rm.yScalarToAdd) * 100).toFixed(1));
-        return {
-          key,
-          group: superShort,
-          name: c.regionName,
-          x: Math.min(98, Math.max(2, x)),
-          y: Math.min(98, Math.max(2, y)),
-        };
-      });
+      const hasValidTransform =
+        !isTdm && rm.xMultiplier !== 0 && rm.yMultiplier !== 0;
+
+      const computedCallouts: MapCallout[] = hasValidTransform
+        ? (rm.callouts ?? []).map((c) => {
+            const superShort = c.superRegionName
+              .replace(' Side', '')
+              .replace('Attacker', 'Atk')
+              .replace('Defender', 'Def');
+            const key = `${superShort} ${c.regionName}`.trim();
+            const x = Number(((c.location.y * rm.xMultiplier + rm.xScalarToAdd) * 100).toFixed(1));
+            const y = Number(((c.location.x * rm.yMultiplier + rm.yScalarToAdd) * 100).toFixed(1));
+            return {
+              key,
+              group: superShort,
+              name: c.regionName,
+              x: Math.min(98, Math.max(2, x)),
+              y: Math.min(98, Math.max(2, y)),
+            };
+          })
+        : [];
 
       const callouts =
         computedCallouts.length > 0 ? computedCallouts : FALLBACK_CALLOUTS[id] ?? existing?.callouts ?? [];
