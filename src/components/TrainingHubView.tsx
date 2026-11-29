@@ -259,12 +259,30 @@ function computeStreak(completedDates: string[]): { streakDays: number; complete
   return { streakDays: streak, completedToday };
 }
 
+// หมวดหมู่ประเภทการซ้อมสำหรับกราฟและฟิลเตอร์ (ตรงกับ Dropdown ทุกรายการ)
+const CHART_CATEGORIES: {
+  id: TrainingScoreLog['category'];
+  label: string;
+  unit: string;
+  isLowerBetter?: boolean;
+}[] = [
+  { id: 'hard-bots', label: 'Hard Bots', unit: 'ตัว' },
+  { id: 'medium-bots', label: 'Medium Bots', unit: 'ตัว' },
+  { id: 'headshot-pct', label: 'Headshot %', unit: '%' },
+  { id: 'dm-kills', label: 'Deathmatch Kills', unit: 'ตัว' },
+  { id: 'eliminate-100', label: 'Eliminate 100 Bots', unit: 'วิ', isLowerBetter: true },
+  { id: 'custom', label: 'Custom', unit: 'แต้ม' },
+];
+
 // ข้อมูลเริ่มต้นตัวอย่างสำหรับกราฟ 7 วัน (เมื่อยังไม่มีข้อมูล)
 function getInitialScoreLogs(): TrainingScoreLog[] {
   const now = new Date();
   const logs: TrainingScoreLog[] = [];
-  const baseScores = [12, 14, 15, 17, 16, 18, 20];
+  const hardBotScores = [12, 14, 15, 17, 16, 18, 20];
+  const medBotScores = [20, 22, 23, 25, 26, 27, 28];
   const hsScores = [28, 30, 32, 35, 34, 38, 41];
+  const dmKillScores = [26, 28, 30, 33, 31, 36, 38];
+  const elim100Scores = [84, 80, 78, 74, 75, 70, 66]; // วินาทียิ่งน้อยยิ่งเร็ว
 
   for (let i = 6; i >= 0; i -= 1) {
     const d = new Date(now);
@@ -278,19 +296,49 @@ function getInitialScoreLogs(): TrainingScoreLog[] {
       timestamp: d.getTime(),
       category: 'hard-bots',
       categoryLabel: 'Hard Bots',
-      score: baseScores[idx],
+      score: hardBotScores[idx],
       unit: 'ตัว',
       note: idx === 6 ? 'ข้อมือนิ่งขึ้น ไม่ลนตอนเป้าโผล่' : undefined,
     });
 
     logs.push({
+      id: `init-mb-${dateKey}`,
+      date: dateKey,
+      timestamp: d.getTime() + 400,
+      category: 'medium-bots',
+      categoryLabel: 'Medium Bots',
+      score: medBotScores[idx],
+      unit: 'ตัว',
+    });
+
+    logs.push({
       id: `init-hs-${dateKey}`,
       date: dateKey,
-      timestamp: d.getTime() + 1000,
+      timestamp: d.getTime() + 800,
       category: 'headshot-pct',
       categoryLabel: 'Headshot %',
       score: hsScores[idx],
       unit: '%',
+    });
+
+    logs.push({
+      id: `init-dm-${dateKey}`,
+      date: dateKey,
+      timestamp: d.getTime() + 1200,
+      category: 'dm-kills',
+      categoryLabel: 'Deathmatch Kills',
+      score: dmKillScores[idx],
+      unit: 'ตัว',
+    });
+
+    logs.push({
+      id: `init-el-${dateKey}`,
+      date: dateKey,
+      timestamp: d.getTime() + 1600,
+      category: 'eliminate-100',
+      categoryLabel: 'Eliminate 100 Bots',
+      score: elim100Scores[idx],
+      unit: 'วิ',
     });
   }
   return logs;
@@ -339,7 +387,18 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
       const raw = localStorage.getItem(SCORES_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // หากมีข้อมูลเดิมแต่ยังไม่มีหมวด eliminate-100 ให้รวมข้อมูลตัวอย่างเข้าไปเพื่อให้เห็นกราฟทันที
+          const hasElim = parsed.some((l: TrainingScoreLog) => l.category === 'eliminate-100');
+          if (!hasElim) {
+            const initial = getInitialScoreLogs();
+            const missing = initial.filter(
+              (l) => l.category === 'eliminate-100' || l.category === 'medium-bots' || l.category === 'dm-kills'
+            );
+            return [...parsed, ...missing];
+          }
+          return parsed;
+        }
       }
     } catch {
       // ignore
@@ -378,8 +437,8 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
   const [newCustomHint, setNewCustomHint] = useState('');
   const [showAddCustom, setShowAddCustom] = useState(false);
 
-  // Chart Metric Filter
-  const [chartMetric, setChartMetric] = useState<'hard-bots' | 'headshot-pct' | 'all'>('hard-bots');
+  // Chart Metric Filter (ตรงกับ Dropdown 'ประเภทการซ้อม' ครบทุกตัว ไม่มี 'ทั้งหมด')
+  const [chartMetric, setChartMetric] = useState<TrainingScoreLog['category']>('hard-bots');
 
   // Persistence Effects
   useEffect(() => {
@@ -543,6 +602,7 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
 
     setScoreLogs((prev) => [newLog, ...prev]);
     setLogNote('');
+    setChartMetric(logCategory); // สลับดูกราฟของหมวดหมู่ที่เพิ่งบันทึกทันที
 
     // เพิ่มวันที่ที่ซ้อมลงใน completedDates เพื่ออัปเดต Streak
     setCompletedDates((prev) => (prev.includes(newLog.date) ? prev : [...prev, newLog.date]));
@@ -573,7 +633,13 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
     setCustomItems((prev) => prev.filter((item) => item.id !== id));
   };
 
-  // คำนวณสถิติย้อนหลัง 7 วันสำหรับกราฟ
+  const activeMetricMeta = useMemo(
+    () => CHART_CATEGORIES.find((c) => c.id === chartMetric) ?? CHART_CATEGORIES[0],
+    [chartMetric]
+  );
+  const isLowerBetter = activeMetricMeta.isLowerBetter ?? false;
+
+  // คำนวณสถิติย้อนหลัง 7 วันสำหรับกราฟ (กรองเฉพาะ category ที่เลือกเท่านั้น ไม่ปนหมวดหมู่อื่น)
   const last7DaysData = useMemo(() => {
     const days: { dateKey: string; dayLabel: string; score: number | null; count: number }[] = [];
     const now = new Date();
@@ -584,17 +650,16 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
       const dateKey = getLocalDateKey(d);
       const dayName = d.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric' });
 
-      // กรองตามหมวดหมู่ที่เลือก
-      const dayLogs = scoreLogs.filter((log) => {
-        if (log.date !== dateKey) return false;
-        if (chartMetric === 'all') return true;
-        return log.category === chartMetric;
-      });
+      // กรองเฉพาะรายการที่ตรงกับ category ที่เลือกเท่านั้น 100%
+      const dayLogs = scoreLogs.filter((log) => log.date === dateKey && log.category === chartMetric);
 
       let score: number | null = null;
       if (dayLogs.length > 0) {
-        // ใช้ค่าสูงสุดของวันนั้น
-        score = Math.max(...dayLogs.map((l) => l.score));
+        // หากเป็นหมวด Eliminate 100 Bots (วินาที) ค่ายิ่งน้อยยิ่งเร็ว (ดึงค่า Min)
+        // หากเป็นหมวดคะแนนทั่วไป ดึงค่า Max
+        score = isLowerBetter
+          ? Math.min(...dayLogs.map((l) => l.score))
+          : Math.max(...dayLogs.map((l) => l.score));
       }
 
       days.push({
@@ -606,12 +671,34 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
     }
 
     const validScores = days.map((d) => d.score).filter((s): s is number => s !== null);
-    const maxScore = validScores.length > 0 ? Math.max(...validScores, 20) : 25;
-    const minScore = validScores.length > 0 ? Math.min(...validScores) : 0;
-    const avgScore = validScores.length > 0 ? Math.round(validScores.reduce((a, b) => a + b, 0) / validScores.length) : 0;
 
-    return { days, maxScore, minScore, avgScore, totalEntries: validScores.length };
-  }, [scoreLogs, chartMetric]);
+    let avgScore = 0;
+    let bestScore = 0;
+    let worstScore = 0;
+
+    if (validScores.length > 0) {
+      avgScore = Math.round((validScores.reduce((a, b) => a + b, 0) / validScores.length) * 10) / 10;
+      if (isLowerBetter) {
+        bestScore = Math.min(...validScores); // เร็วที่สุด (Min)
+        worstScore = Math.max(...validScores);
+      } else {
+        bestScore = Math.max(...validScores); // สูงสุด (Max)
+        worstScore = Math.min(...validScores);
+      }
+    }
+
+    return {
+      days,
+      avgScore,
+      bestScore,
+      worstScore,
+      validScores,
+      totalEntries: validScores.length,
+      isLowerBetter,
+      unit: activeMetricMeta.unit,
+      label: activeMetricMeta.label,
+    };
+  }, [scoreLogs, chartMetric, isLowerBetter, activeMetricMeta.unit, activeMetricMeta.label]);
 
   // ตรวจสอบว่า Drill นี้ตรงกับจุดอ่อนหรือไม่
   const isDrillHighlighted = (drillText: string) => {
@@ -1252,56 +1339,63 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
                 </p>
               </div>
 
-              {/* Chart Metric Selector */}
-              <div className="flex items-center gap-1 border border-[#263145] bg-[#0B0E14] p-1">
-                <button
-                  type="button"
-                  onClick={() => setChartMetric('hard-bots')}
-                  className={`px-2.5 py-1 text-xs font-semibold transition-colors ${
-                    chartMetric === 'hard-bots'
-                      ? 'bg-[#FF4655] text-white'
-                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-                  }`}
-                >
-                  Hard Bots
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setChartMetric('headshot-pct')}
-                  className={`px-2.5 py-1 text-xs font-semibold transition-colors ${
-                    chartMetric === 'headshot-pct'
-                      ? 'bg-[#22D3EE] text-[#0B0E14]'
-                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-                  }`}
-                >
-                  Headshot %
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setChartMetric('all')}
-                  className={`px-2.5 py-1 text-xs font-semibold transition-colors ${
-                    chartMetric === 'all'
-                      ? 'bg-[#FBBF24] text-[#0B0E14]'
-                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-                  }`}
-                >
-                  ทั้งหมด
-                </button>
+              {/* Chart Metric Selector (ตรงกับ Dropdown 'ประเภทการซ้อม' ครบ 6 หมวด ไม่มี 'ทั้งหมด') */}
+              <div className="flex flex-wrap items-center gap-1 border border-[#263145] bg-[#0B0E14] p-1">
+                {CHART_CATEGORIES.map((cat) => {
+                  const isSelected = chartMetric === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setChartMetric(cat.id)}
+                      className={`px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        isSelected
+                          ? cat.id === 'hard-bots'
+                            ? 'bg-[#FF4655] text-white shadow-sm'
+                            : cat.id === 'medium-bots'
+                            ? 'bg-[#38BDF8] text-[#0B0E14] shadow-sm'
+                            : cat.id === 'headshot-pct'
+                            ? 'bg-[#22D3EE] text-[#0B0E14] shadow-sm'
+                            : cat.id === 'dm-kills'
+                            ? 'bg-[#34D399] text-[#0B0E14] shadow-sm'
+                            : cat.id === 'eliminate-100'
+                            ? 'bg-[#FBBF24] text-[#0B0E14] shadow-sm'
+                            : 'bg-[#A855F7] text-white shadow-sm'
+                          : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
             {/* 7-Day SVG Bar & Trend Graph */}
             <div className="border border-[#263145] bg-[#0B0E14] p-4">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold text-[#CBD5E1]">
-                  กราฟเปรียบเทียบพัฒนาการย้อนหลัง 7 วัน ({chartMetric === 'hard-bots' ? 'คะแนน Hard Bots' : chartMetric === 'headshot-pct' ? 'Headshot %' : 'คะแนนการซ้อม'})
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-[#CBD5E1]">
+                    กราฟเปรียบเทียบพัฒนาการย้อนหลัง 7 วัน — {last7DaysData.label}
+                  </span>
+                  {last7DaysData.isLowerBetter && (
+                    <span className="border border-[#FBBF24]/50 bg-[#FBBF24]/10 px-2 py-0.5 text-[10px] font-bold text-[#FBBF24]">
+                      ⚡ ยิ่งเวลาน้อย กราฟยิ่งสูงขึ้น (เร็วกว่า = ดีกว่า)
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-3 text-xs">
                   <span className="text-[#94A3B8]">
-                    เฉลี่ย: <strong className="text-[#34D399]">{last7DaysData.avgScore}</strong>
+                    เฉลี่ย:{' '}
+                    <strong className="font-mono text-[#34D399]">
+                      {last7DaysData.avgScore} {last7DaysData.unit}
+                    </strong>
                   </span>
                   <span className="text-[#94A3B8]">
-                    สูงสุด: <strong className="text-[#FBBF24]">{last7DaysData.maxScore}</strong>
+                    {last7DaysData.isLowerBetter ? 'เร็วที่สุด (Min):' : 'สูงสุด:'}{' '}
+                    <strong className="font-mono text-[#FBBF24]">
+                      {last7DaysData.bestScore} {last7DaysData.unit}
+                    </strong>
                   </span>
                 </div>
               </div>
@@ -1329,36 +1423,70 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
                   {last7DaysData.days.map((item, i) => {
                     const colW = 50;
                     const x = 70 + i * 90;
-                    const maxAllowed = Math.max(last7DaysData.maxScore * 1.15, 10);
-                    const val = item.score ?? 0;
-                    const barH = Math.max(8, (val / maxAllowed) * 110);
-                    const y = 130 - barH;
+                    const val = item.score;
                     const isToday = i === 6;
+                    const isBest =
+                      val !== null && val === last7DaysData.bestScore && last7DaysData.totalEntries > 1;
+
+                    let barH = 8;
+                    if (val !== null) {
+                      if (last7DaysData.isLowerBetter) {
+                        // กลับด้านกราฟให้ค่าน้อย (เวลาเร็ว) อยู่สูงกว่า
+                        const worstTime =
+                          last7DaysData.worstScore > 0 ? last7DaysData.worstScore : 90;
+                        const bestTime =
+                          last7DaysData.bestScore > 0 ? last7DaysData.bestScore : 50;
+                        const ceilingTime = Math.max(worstTime + 8, 80);
+                        const floorTime = Math.max(10, bestTime - 12);
+                        const range = Math.max(10, ceilingTime - floorTime);
+                        const speedRatio = Math.max(
+                          0.15,
+                          Math.min(1.0, (ceilingTime - val) / range)
+                        );
+                        barH = Math.round(speedRatio * 105);
+                      } else {
+                        const maxAllowed = Math.max(last7DaysData.bestScore * 1.15, 10);
+                        barH = Math.max(12, (val / maxAllowed) * 105);
+                      }
+                    }
+                    const y = 130 - barH;
 
                     return (
                       <g key={item.dateKey}>
                         {/* Bar */}
-                        {item.score !== null ? (
+                        {val !== null ? (
                           <>
                             <rect
                               x={x - colW / 2}
                               y={y}
                               width={colW}
                               height={barH}
-                              fill={isToday ? '#FF4655' : 'url(#barGrad)'}
+                              fill={isBest ? '#FBBF24' : isToday ? '#FF4655' : 'url(#barGrad)'}
                               rx="3"
                               className="transition-all hover:opacity-90"
                             />
                             <text
                               x={x}
                               y={y - 6}
-                              fill={isToday ? '#FF4655' : '#34D399'}
+                              fill={isBest ? '#FBBF24' : isToday ? '#FF4655' : '#34D399'}
                               fontSize="11"
                               fontWeight="bold"
                               textAnchor="middle"
                             >
-                              {item.score}
+                              {val} {last7DaysData.unit}
                             </text>
+                            {isBest && (
+                              <text
+                                x={x}
+                                y={y + 14}
+                                fill="#0B0E14"
+                                fontSize="9"
+                                fontWeight="bold"
+                                textAnchor="middle"
+                              >
+                                {last7DaysData.isLowerBetter ? 'FAST' : 'MAX'}
+                              </text>
+                            )}
                           </>
                         ) : (
                           <rect
