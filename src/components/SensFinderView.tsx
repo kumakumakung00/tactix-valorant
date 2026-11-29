@@ -205,6 +205,9 @@ export function SensFinderView() {
   const arenaSizeRef = useRef({ w: DEFAULT_ARENA_W, h: DEFAULT_ARENA_H });
   const [fullscreenState, setFullscreenState] = useState<FullscreenState>('none');
   const [waitingToStartStage, setWaitingToStartStage] = useState(false);
+  const runningRef = useRef(false);
+  const lastWindowSizeRef = useRef({ w: 0, h: 0 });
+  const bannerTimerRef = useRef<number | null>(null);
   const crosshairRef = useRef({ x: DEFAULT_ARENA_W / 2, y: DEFAULT_ARENA_H / 2 });
   const prevCrosshairRef = useRef({ x: DEFAULT_ARENA_W / 2, y: DEFAULT_ARENA_H / 2 });
   const rafRef = useRef<number>(0);
@@ -219,6 +222,9 @@ export function SensFinderView() {
   const onTargetFramesRef = useRef(0);
   const stabilitySamplesRef = useRef<number[]>([]);
   const prevTargetPosRef = useRef({ x: DEFAULT_ARENA_W / 2, y: DEFAULT_ARENA_H / 2 });
+  const trackPhaseXRef = useRef(0);
+  const trackPhaseYRef = useRef(0);
+  const trackMouseSpeedEmaRef = useRef(0);
 
   // Ref ด่าน 3
   const switchTargetsRef = useRef<SwitchTarget[]>([]);
@@ -481,6 +487,9 @@ export function SensFinderView() {
         trackFrameCountRef.current = 0;
         onTargetFramesRef.current = 0;
         stabilitySamplesRef.current = [];
+        trackPhaseXRef.current = 0;
+        trackPhaseYRef.current = 0;
+        trackMouseSpeedEmaRef.current = 0;
         prevTargetPosRef.current = { x: cw / 2, y: ch / 2 };
       } else if (nextStage === 'switching') {
         initSwitchTargets();
@@ -501,6 +510,11 @@ export function SensFinderView() {
       }
 
       // หยุดเวลารอหน้าจอ Ready Overlay ก่อนเริ่มด่านถัดไป
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = null;
+      }
+      runningRef.current = false;
       setRunning(false);
       setWaitingToStartStage(true);
       setBannerMessage(null);
@@ -528,6 +542,9 @@ export function SensFinderView() {
       trackFrameCountRef.current = 0;
       onTargetFramesRef.current = 0;
       stabilitySamplesRef.current = [];
+      trackPhaseXRef.current = 0;
+      trackPhaseYRef.current = 0;
+      trackMouseSpeedEmaRef.current = 0;
       prevTargetPosRef.current = { x: cw / 2, y: ch / 2 };
       setBannerMessage('⚡ ด่าน 2/5: Smooth Tracking (เลี้ยงเป้าตามการเคลื่อนที่)');
     } else if (activeStage === 'switching') {
@@ -544,9 +561,16 @@ export function SensFinderView() {
       setBannerMessage('🧱 ด่าน 5/5: Micro-Correction & Angle Hold (ดักขอบกำแพงยิงหัวทันที)');
     }
 
+    runningRef.current = true;
     setWaitingToStartStage(false);
     setRunning(true);
-    setTimeout(() => setBannerMessage(null), 2400);
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+    }
+    bannerTimerRef.current = window.setTimeout(() => {
+      setBannerMessage(null);
+      bannerTimerRef.current = null;
+    }, 2400);
   }, [
     phase,
     waitingToStartStage,
@@ -558,6 +582,11 @@ export function SensFinderView() {
 
   // จบการทดสอบครบ 5 ด่านทั้งหมด
   const finishAllStages = useCallback(() => {
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    runningRef.current = false;
     setRunning(false);
     setBannerMessage(null);
     recoilIsFiringRef.current = false;
@@ -638,6 +667,7 @@ export function SensFinderView() {
     stageStartTimeRef.current = 0;
     flickTargetRef.current = null;
 
+    runningRef.current = false;
     setWaitingToStartStage(true);
     setRunning(false);
     setPhase('test');
@@ -658,6 +688,11 @@ export function SensFinderView() {
   // ยกเลิกและออกจาก Fullscreen
   const handleCancelTest = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    runningRef.current = false;
     recoilIsFiringRef.current = false;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -669,20 +704,38 @@ export function SensFinderView() {
     setBannerMessage(null);
   }, []);
 
-  // ติดตามขนาดของพื้นที่ทดสอบแบบ Responsive เต็มจอ
+  // ล็อกขนาด Arena Canvas ให้คงที่ตั้งแต่วินาทีแรกที่เข้าหน้าด่าน
+  // ห้ามรีเซ็ตขนาด canvas.width/height ระหว่างกำลังเล่น ยกเว้นเมื่อผู้ใช้ปรับขนาดหน้าต่างเบราว์เซอร์จริง
   useEffect(() => {
     if (phase !== 'test') return;
     const wrap = arenaWrapRef.current;
     if (!wrap) return;
 
-    const updateSize = () => {
+    lastWindowSizeRef.current = { w: window.innerWidth, h: window.innerHeight };
+
+    const syncArenaSize = (forceIfWindowChanged = false) => {
       const rect = wrap.getBoundingClientRect();
       const w = Math.max(480, Math.floor(rect.width));
       const h = Math.max(320, Math.floor(rect.height));
+      if (w <= 0 || h <= 0) return;
+
+      const winW = window.innerWidth;
+      const winH = window.innerHeight;
+      const windowResized =
+        winW !== lastWindowSizeRef.current.w || winH !== lastWindowSizeRef.current.h;
+      if (windowResized) {
+        lastWindowSizeRef.current = { w: winW, h: winH };
+      }
+
+      // ระหว่างเกมกำลังเล่นอยู่ ห้ามรีเซ็ต canvas.width/height หากหน้าต่างเบราว์เซอร์ไม่ได้เปลี่ยนขนาดจริง
+      if (runningRef.current && !forceIfWindowChanged && !windowResized) {
+        return;
+      }
+
       if (arenaSizeRef.current.w !== w || arenaSizeRef.current.h !== h) {
         arenaSizeRef.current = { w, h };
         setArenaSize({ w, h });
-        if (waitingToStartStage) {
+        if (!runningRef.current) {
           crosshairRef.current = { x: w / 2, y: h / 2 };
           prevCrosshairRef.current = { x: w / 2, y: h / 2 };
           if (stageRef.current === 'switching') {
@@ -692,11 +745,28 @@ export function SensFinderView() {
       }
     };
 
-    updateSize();
-    const ro = new ResizeObserver(updateSize);
+    const initRaf = requestAnimationFrame(() => syncArenaSize(true));
+    const onWindowResize = () => syncArenaSize(true);
+    const onFsResize = () => {
+      requestAnimationFrame(() => syncArenaSize(true));
+    };
+
+    const ro = new ResizeObserver(() => syncArenaSize(false));
     ro.observe(wrap);
-    return () => ro.disconnect();
-  }, [phase, fullscreenState, waitingToStartStage, initSwitchTargets]);
+    window.addEventListener('resize', onWindowResize);
+    document.addEventListener('fullscreenchange', onFsResize);
+
+    return () => {
+      cancelAnimationFrame(initRaf);
+      ro.disconnect();
+      window.removeEventListener('resize', onWindowResize);
+      document.removeEventListener('fullscreenchange', onFsResize);
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = null;
+      }
+    };
+  }, [phase, initSwitchTargets]);
 
   // ติดตามการเปลี่ยนแปลง Fullscreen จากภายนอก (เช่น กด ESC ของเบราว์เซอร์)
   useEffect(() => {
@@ -797,7 +867,7 @@ export function SensFinderView() {
 
     const tick = () => {
       const now = performance.now();
-      const dt = Math.max(0.001, (now - lastFrameTime) / 1000);
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
       lastFrameTime = now;
 
       const elapsed = now - stageStartTimeRef.current;
@@ -895,15 +965,20 @@ export function SensFinderView() {
         }
       }
 
-      // ด่าน 2: Smooth Tracking (เคลื่อนที่ครอบคลุมพื้นที่ขนาดใหม่อย่างสมดุล)
+      // ด่าน 2: Smooth Tracking (เคลื่อนที่ช้าลง 40-50% ใกล้เคียงการเดิน/วิ่ง Valorant และอิงตาม dt สำหรับ 60/144/240Hz)
       if (currentStage === 'tracking') {
-        const t = (now - stageStartTimeRef.current) / 1000;
         const radius = 28;
-        const ampX = Math.max(150, cw * 0.4);
-        const secondaryAmpX = Math.min(34, cw * 0.03);
-        const ampY = Math.max(70, ch * 0.3);
-        const rawTtX = cw / 2 + Math.sin(t * 1.45) * ampX + Math.sin(t * 3.1) * secondaryAmpX;
-        const rawTtY = ch / 2 + Math.cos(t * 1.05) * ampY;
+        const ampX = Math.max(150, Math.min(cw / 2 - radius - 36, cw * 0.36));
+        const ampY = Math.max(60, Math.min(ch / 2 - radius - 36, ch * 0.24));
+        const targetPeakSpeedPx = 235;
+        const omegaX = Math.min(0.85, Math.max(0.42, targetPeakSpeedPx / ampX));
+        const omegaY = omegaX * 0.73;
+
+        trackPhaseXRef.current += omegaX * dt;
+        trackPhaseYRef.current += omegaY * dt;
+
+        const rawTtX = cw / 2 + Math.sin(trackPhaseXRef.current) * ampX;
+        const rawTtY = ch / 2 + Math.sin(trackPhaseYRef.current) * ampY;
         const ttX = Math.max(radius + 24, Math.min(cw - radius - 24, rawTtX));
         const ttY = Math.max(radius + 24, Math.min(ch - radius - 24, rawTtY));
 
@@ -913,13 +988,19 @@ export function SensFinderView() {
         trackFrameCountRef.current += 1;
         if (isOnTarget) onTargetFramesRef.current += 1;
 
-        const mouseSpeed = Math.hypot(cross.x - prevCross.x, cross.y - prevCross.y) / dt;
+        const instMouseSpeed = Math.hypot(cross.x - prevCross.x, cross.y - prevCross.y) / dt;
+        const emaAlpha = 1 - Math.exp(-16 * dt);
+        trackMouseSpeedEmaRef.current =
+          trackMouseSpeedEmaRef.current === 0
+            ? instMouseSpeed
+            : trackMouseSpeedEmaRef.current + (instMouseSpeed - trackMouseSpeedEmaRef.current) * emaAlpha;
+
         const targetSpeed =
           Math.hypot(ttX - prevTargetPosRef.current.x, ttY - prevTargetPosRef.current.y) / dt;
         prevTargetPosRef.current = { x: ttX, y: ttY };
 
         if (isOnTarget) {
-          const speedDiff = Math.abs(mouseSpeed - targetSpeed);
+          const speedDiff = Math.abs(trackMouseSpeedEmaRef.current - targetSpeed);
           const frameStability = Math.max(30, Math.min(100, 100 - speedDiff * 0.08));
           stabilitySamplesRef.current.push(frameStability);
         } else if (dist < radius * 2) {
@@ -943,7 +1024,8 @@ export function SensFinderView() {
         if (isOnTarget) {
           ctx.fillStyle = '#34D399';
           ctx.font = 'bold 10px monospace';
-          ctx.fillText('LOCKED ON', ttX - 30, ttY - radius - 8);
+          ctx.textAlign = 'center';
+          ctx.fillText('LOCKED ON', ttX, ttY - radius - 8);
         }
       }
 
@@ -1573,7 +1655,11 @@ export function SensFinderView() {
   const calculated = useMemo(() => calculateRecommendedSens(stats), [stats]);
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin bg-[#0B0E14] p-4 lg:p-6 text-[#F1F5F9]">
+    <div
+      className={`min-h-0 flex-1 bg-[#0B0E14] p-4 lg:p-6 text-[#F1F5F9] ${
+        phase === 'test' ? 'overflow-hidden' : 'overflow-y-auto scrollbar-thin'
+      }`}
+    >
       <div className="mx-auto max-w-4xl space-y-5">
         {/* Header */}
         <div>
@@ -1819,13 +1905,7 @@ export function SensFinderView() {
                 </div>
               </div>
 
-              {bannerMessage && (
-                <div className="shrink-0 border border-[#FBBF24]/60 bg-[#FBBF24]/15 px-3 py-1.5 text-center text-xs font-bold text-[#FBBF24]">
-                  {bannerMessage}
-                </div>
-              )}
-
-              {/* Full-Screen Dynamic Responsive Arena Canvas */}
+              {/* Full-Screen Dynamic Responsive Arena Canvas (ขนาดล็อกคงที่ไม่ขยับเมื่อ Overlay/Banner เปลี่ยน) */}
               <div
                 ref={arenaWrapRef}
                 className="relative flex-1 min-h-0 w-full overflow-hidden border border-[#263145] bg-[#0B0E14] shadow-2xl"
@@ -1841,7 +1921,14 @@ export function SensFinderView() {
                   aria-label="พื้นที่ทดสอบมินิเกมเล็งเป้า"
                 />
 
-                {/* Ready Overlay: การ์ดเตรียมพร้อมก่อนเริ่มทุกด่าน */}
+                {/* Floating Stage Banner (position: absolute เพื่อไม่ให้ดันขนาด Arena Canvas) */}
+                {bannerMessage && !waitingToStartStage && (
+                  <div className="pointer-events-none absolute top-3 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap border border-[#FBBF24]/60 bg-[#0B0E14]/85 px-3.5 py-1.5 text-center text-xs font-bold text-[#FBBF24] shadow-lg backdrop-blur-sm">
+                    {bannerMessage}
+                  </div>
+                )}
+
+                {/* Ready Overlay: ลอยทับด้านบนด้วย position: absolute inset-0 */}
                 {waitingToStartStage && (
                   <div
                     onMouseDown={(e) => e.stopPropagation()}
@@ -1897,9 +1984,9 @@ export function SensFinderView() {
                 )}
               </div>
 
-              {/* แถบสถานะด้านล่าง */}
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
-                <span>
+              {/* แถบสถานะด้านล่าง (ความสูงคงที่ 1 แถว ป้องกันการดันกรอบ Canvas) */}
+              <div className="flex h-8 shrink-0 items-center justify-between gap-3 text-xs text-[#94A3B8]">
+                <span className="min-w-0 truncate">
                   {waitingToStartStage && `⏳ เตรียมพร้อม — ${STAGE_OVERLAY_INFO[stage].title} (รอกดเริ่ม หรือ Spacebar)`}
                   {!waitingToStartStage && stage === 'flick' && `ด่าน 1/5: ยิงเป้าสุ่มขนาดเล็ก | โดน: ${flickHits} | แม่น: ${stats.flickAccuracyPct}%`}
                   {!waitingToStartStage && stage === 'tracking' && `ด่าน 2/5: เลี้ยงเป้าตามการเคลื่อนที่ | เกาะเป้า: ${stats.trackingPct}% | ความนิ่ง: ${stats.stabilityScore}%`}
@@ -1907,8 +1994,8 @@ export function SensFinderView() {
                   {!waitingToStartStage && stage === 'recoil' && `ด่าน 4/5: คลิกซ้ายค้างในวงกลางแล้วลากเมาส์ลงเลี้ยงเป้า | ปล่อยคลิกรีเซ็ตแรงดีด (ทำไปแล้ว ${recoilBurstsCount} รอบ)`}
                   {!waitingToStartStage && stage === 'micro' && `ด่าน 5/5: ถือเป้าใกล้ขอบกำแพงรอหัวแดงโผล่ | โดน: ${microHits}/${microPeeksTotal} | แม่นข้อมือ: ${stats.microAccuracyPct}%`}
                 </span>
-                <div className="flex items-center gap-3">
-                  <span className="font-mono-tabular font-bold text-[#F1F5F9]">
+                <div className="flex shrink-0 items-center gap-3">
+                  <span className="font-mono-tabular font-bold text-[#F1F5F9] whitespace-nowrap">
                     เวลาคงเหลือของด่านนี้:{' '}
                     <span className={waitingToStartStage ? 'text-[#38BDF8]' : 'text-[#FBBF24]'}>
                       {timeLeft}s {waitingToStartStage ? '(รอเริ่ม)' : ''}
@@ -1917,7 +2004,7 @@ export function SensFinderView() {
                   <button
                     type="button"
                     onClick={handleCancelTest}
-                    className="border border-[#F87171]/50 bg-[#F87171]/10 px-2.5 py-1 text-[11px] font-semibold text-[#F87171] transition-colors hover:bg-[#F87171]/20"
+                    className="border border-[#F87171]/50 bg-[#F87171]/10 px-2.5 py-1 text-[11px] font-semibold text-[#F87171] transition-colors hover:bg-[#F87171]/20 whitespace-nowrap"
                   >
                     ESC / ยกเลิก
                   </button>
