@@ -43,6 +43,7 @@ export interface LiveCoachRequest {
 
 export interface MapZoneMarker {
   id: string;
+  site: string;
   kind: 'danger' | 'target';
   label: string;
   detail: string;
@@ -279,8 +280,8 @@ function analyzeTacticalIntent(
   return isAttack ? 'fast_exec' : 'anti_rush';
 }
 
-function clamp(n: number): number {
-  return Math.min(90, Math.max(10, Math.round(n)));
+function clampCoord(n: number, min = 10, max = 90): number {
+  return Number(Math.min(max, Math.max(min, n)).toFixed(1));
 }
 
 function pickCalloutCoord(
@@ -290,9 +291,129 @@ function pickCalloutCoord(
 ): { key: string; x: number; y: number } {
   for (const rx of regexList) {
     const found = callouts.find((c) => rx.test(c.key) || rx.test(c.group));
-    if (found) return { key: found.key, x: clamp(found.x), y: clamp(found.y) };
+    if (found) {
+      return {
+        key: found.key,
+        x: clampCoord(found.x),
+        y: clampCoord(found.y),
+      };
+    }
   }
   return fallback;
+}
+
+interface SiteAnchorBundle {
+  site: string;
+  sitePt: { key: string; x: number; y: number };
+  chokePt: { key: string; x: number; y: number };
+  linkPt: { key: string; x: number; y: number };
+}
+
+function resolveSiteAnchor(
+  site: string,
+  callouts: CoachCalloutInput[]
+): SiteAnchorBundle {
+  const sUpper = site.toUpperCase();
+  const groupCallouts = callouts.filter(
+    (c) => c.group.toUpperCase() === sUpper || new RegExp(`^${sUpper}\\b`, 'i').test(c.key)
+  );
+  const searchPool = groupCallouts.length > 0 ? groupCallouts : callouts;
+
+  const defaultSite =
+    sUpper === 'A'
+      ? { key: 'A Site', x: 22, y: 34 }
+      : sUpper === 'C'
+      ? { key: 'C Site', x: 80, y: 34 }
+      : { key: 'B Site', x: 76, y: 34 };
+  const defaultChoke =
+    sUpper === 'A'
+      ? { key: 'A Main', x: 21, y: 58 }
+      : sUpper === 'C'
+      ? { key: 'C Main', x: 80, y: 60 }
+      : { key: 'B Main', x: 78, y: 58 };
+  const defaultLink =
+    sUpper === 'A'
+      ? { key: 'A Link', x: 35, y: 36 }
+      : sUpper === 'C'
+      ? { key: 'C Link', x: 66, y: 40 }
+      : { key: 'B Link', x: 64, y: 38 };
+
+  const sitePt = pickCalloutCoord(
+    searchPool,
+    [new RegExp(`^${sUpper}\\s+Site$`, 'i'), /Site/i],
+    defaultSite
+  );
+
+  const chokePt = pickCalloutCoord(
+    searchPool,
+    [
+      /(Main|Long|Bath|Cave|Ramps|Rubble|Belt|Mound|Shop|Pillars|Green|Garage|Hookah|Elbow)/i,
+      /(Lobby|Hall|Root|Bend|Ramp)/i,
+    ],
+    defaultChoke
+  );
+
+  const nonSitePool = searchPool.filter((c) => c.key !== sitePt.key && c.key !== chokePt.key);
+  const linkPt = pickCalloutCoord(
+    nonSitePool.length > 0 ? nonSitePool : searchPool,
+    [
+      /(Link|Short|Tree|Heaven|Tower|Market|Window|Screens|Drop|Rafters|Security|Waterfall|Tunnel|Kitchen|Nest|Canteen|Rope|Catwalk|Alley|Upper)/i,
+      /(Side|Back|Secret|Boba|Door)/i,
+    ],
+    defaultLink
+  );
+
+  return { site: sUpper, sitePt, chokePt, linkPt };
+}
+
+function resolveTdmLanes(callouts: CoachCalloutInput[]) {
+  const leftPt = pickCalloutCoord(callouts, [/left/i], { key: 'Left Lane', x: 22, y: 50 });
+  const midPt = pickCalloutCoord(callouts, [/mid/i], { key: 'Mid Arena', x: 50, y: 50 });
+  const rightPt = pickCalloutCoord(callouts, [/right/i], { key: 'Right Lane', x: 78, y: 50 });
+  return [
+    { lane: 'LEFT', labelPrefix: '[ซ้าย]', pt: leftPt },
+    { lane: 'MID', labelPrefix: '[กลาง]', pt: midPt },
+    { lane: 'RIGHT', labelPrefix: '[ขวา]', pt: rightPt },
+  ];
+}
+
+function resolveZoneCollisions(zones: MapZoneMarker[]): MapZoneMarker[] {
+  const adjusted = zones.map((z) => ({ ...z }));
+  const minDist = 18.5;
+
+  for (let pass = 0; pass < 7; pass += 1) {
+    for (let i = 0; i < adjusted.length; i += 1) {
+      for (let j = i + 1; j < adjusted.length; j += 1) {
+        const a = adjusted[i];
+        const b = adjusted[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist) {
+          const overlap = (minDist - dist) / 2 + 0.9;
+          const angle = dist > 0.25 ? Math.atan2(dy, dx) : ((i + j) % 4) * (Math.PI / 2) + 0.45;
+          const pushX = Math.cos(angle) * overlap;
+          const pushY = Math.sin(angle) * overlap;
+          a.x = clampCoord(a.x - pushX, 9, 91);
+          a.y = clampCoord(a.y - pushY, 9, 91);
+          b.x = clampCoord(b.x + pushX, 9, 91);
+          b.y = clampCoord(b.y + pushY, 9, 91);
+        }
+      }
+    }
+  }
+
+  return adjusted;
+}
+
+function detectFocusSite(situation: string, sites: string[]): string {
+  const cleanSites = sites.filter((s) => s !== 'TDM');
+  if (cleanSites.length === 0) return 'A';
+  for (const s of cleanSites) {
+    const rx = new RegExp(`(^|\\s)${s}(\\s|$|ไซท์|site|main|long|link)`, 'i');
+    if (rx.test(situation)) return s.toUpperCase();
+  }
+  return cleanSites[0].toUpperCase();
 }
 
 export function buildMidRoundPivots({
@@ -372,6 +493,419 @@ function formatVoiceByMomentum(momentum: MatchMomentum, coreCall: string): strin
   return `แต้มสูสีนะรอบนี้ เล่นเป็นคู่ชัวร์ๆ — ${coreCall} ได้คิลแล้วคุมจังหวะปิดรอบทันที!`;
 }
 
+function buildMultiSiteZonesForIntent({
+  intent,
+  isAttack,
+  isTdm,
+  siteAnchors,
+  tdmLanes,
+  midPt,
+  focusSite,
+}: {
+  intent: TacticalIntent;
+  isAttack: boolean;
+  isTdm: boolean;
+  siteAnchors: SiteAnchorBundle[];
+  tdmLanes: ReturnType<typeof resolveTdmLanes>;
+  midPt: { key: string; x: number; y: number } | null;
+  focusSite: string;
+}): MapZoneMarker[] {
+  if (isTdm) {
+    const tdmZones: MapZoneMarker[] = [];
+    for (const lane of tdmLanes) {
+      tdmZones.push({
+        id: `dz-tdm-${lane.lane.toLowerCase()}`,
+        site: lane.lane,
+        kind: 'danger',
+        label: `${lane.labelPrefix} มุมดัก/ดันสวน`,
+        detail: `ระวังตัวดักเปิดมุมและสกิลขัดขวางตรง ${lane.pt.key}`,
+        x: clampCoord(lane.pt.x, 12, 88),
+        y: clampCoord(lane.pt.y - 9, 12, 88),
+        radius: 7.4,
+      });
+      tdmZones.push({
+        id: `tz-tdm-${lane.lane.toLowerCase()}`,
+        site: lane.lane,
+        kind: 'target',
+        label: `${lane.labelPrefix} จุดเดินคู่เทรด`,
+        detail: `ชิงพื้นที่และแลกเทรดเป็นคู่บริเวณ ${lane.pt.key}`,
+        x: clampCoord(lane.pt.x, 12, 88),
+        y: clampCoord(lane.pt.y + 10, 12, 88),
+        radius: 7.4,
+      });
+    }
+    return resolveZoneCollisions(tdmZones);
+  }
+
+  const zones: MapZoneMarker[] = [];
+  const baseRadius = siteAnchors.length >= 3 ? 7.2 : 8.2;
+
+  for (const anchor of siteAnchors) {
+    const { site, sitePt, chokePt, linkPt } = anchor;
+    const isFocused = site === focusSite;
+
+    switch (intent) {
+      case 'enemy_push': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] จุดดันสวนเร็ว`,
+            detail: `ศัตรูชอบดันโผล่หน้า ${chokePt.key} ต้นรอบ ห้ามเดินเหม่อ`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] มุมซ้อนดักเทรด`,
+            detail: `ตั้งเป้าคู่ดักกินคิลตัวดัน แล้วเจาะเข้า ${sitePt.key}`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.5,
+          }
+        );
+        break;
+      }
+
+      case 'enemy_stack': {
+        if (isFocused) {
+          zones.push(
+            {
+              id: `dz-${site}-1`,
+              site,
+              kind: 'danger',
+              label: `[${site}] ซ้อนไซท์หนา 3-4 คน`,
+              detail: `เลี่ยงการบุกชนตรงๆ ใน ${sitePt.key} เสี่ยงโดนรุม`,
+              x: sitePt.x,
+              y: sitePt.y,
+              radius: baseRadius + 0.8,
+            },
+            {
+              id: `tz-${site}-1`,
+              site,
+              kind: 'target',
+              label: `[${site}] ปาสกิลล่อเสียง`,
+              detail: `ทิ้ง 1 คนปาสกิลล่อหน้า ${chokePt.key} ดึงตัวซ้อนไว้`,
+              x: chokePt.x,
+              y: chokePt.y,
+              radius: baseRadius - 0.3,
+            }
+          );
+        } else {
+          zones.push(
+            {
+              id: `dz-${site}-1`,
+              site,
+              kind: 'danger',
+              label: `[${site}] ระวังตัวหมุนเสริม`,
+              detail: `ตัดเส้นหมุนจากทาง ${linkPt.key} ก่อนเข้าปัก Spike`,
+              x: linkPt.x,
+              y: linkPt.y,
+              radius: baseRadius - 0.3,
+            },
+            {
+              id: `tz-${site}-1`,
+              site,
+              kind: 'target',
+              label: `[${site}] ไซท์โล่งเจาะเข้า`,
+              detail: `ตัวเฝ้าบางมาก รีบเจาะและวาง Spike ใน ${sitePt.key}`,
+              x: sitePt.x,
+              y: sitePt.y,
+              radius: baseRadius + 0.8,
+            }
+          );
+        }
+        break;
+      }
+
+      case 'enemy_retake': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: isAttack ? `[${site}] ทางทีม Retake` : `[${site}] จุดดักตัวรีเทค`,
+            detail: isAttack
+              ? `ระวังศัตรูโถมรีเทคพร้อมสกิลทาง ${linkPt.key}`
+              : `ศัตรูดักยิงคนเดินเข้าหน้า ${chokePt.key} ห้ามเข้าทีละคน`,
+            x: isAttack ? linkPt.x : chokePt.x,
+            y: isAttack ? linkPt.y : chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: isAttack ? `[${site}] ปัก/คุมเปิดมุม` : `[${site}] จุดเข้า Retake คู่`,
+            detail: isAttack
+              ? `ปัก Spike จุดเปิดใน ${sitePt.key} แล้วถอยคุมจาก ${chokePt.key}`
+              : `นัดเข้า ${sitePt.key} พร้อมกันจากทางเชื่อมและ CT`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.4,
+          }
+        );
+        break;
+      }
+
+      case 'anti_op': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] เส้นเล็ง Op มุมยาว`,
+            detail: `ห้าม Dry Peek ตัวเปล่าหน้า ${chokePt.key} ต้องลง Smoke/Flash`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] บีบเข้ามุมประชิด`,
+            detail: `บังตา Op แล้วบีบระยะใกล้ทาง ${linkPt.key} เข้า ${sitePt.key}`,
+            x: linkPt.x,
+            y: linkPt.y,
+            radius: baseRadius,
+          }
+        );
+        break;
+      }
+
+      case 'anti_flank': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] เส้นอ้อมตุ๋ยหลัง`,
+            detail: `ระวังตัวลอบตุ๋ยเดินอ้อมขึ้นทาง ${chokePt.key}`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] วางสาย+เข้าไซท์ไว`,
+            detail: `วางกับดักกันหลังแล้วเร่งเข้าปักใน ${sitePt.key}`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.3,
+          }
+        );
+        break;
+      }
+
+      case 'break_traps': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] ดงกับดัก Sentinel`,
+            detail: `เคลียร์สาย/ป้อมหน้า ${chokePt.key} ก่อนเดินพุ่งเข้า`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] ทาง Split อ้อมสาย`,
+            detail: `ใช้เส้นทางเชื่อม ${linkPt.key} บีบเข้า ${sitePt.key} สองทาง`,
+            x: linkPt.x,
+            y: linkPt.y,
+            radius: baseRadius + 0.3,
+          }
+        );
+        break;
+      }
+
+      case 'anti_rush': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] จุดโถม 5 คน`,
+            detail: `อย่ายืนดวลหน้า ${chokePt.key} ปาควัน+ไฟถ่วงหัวขบวนทันที`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius + 0.4,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] Crossfire ลึกในไซท์`,
+            detail: `ถอยรุมยิงซ้อนใน ${sitePt.key} รอเพื่อนหมุนตีขนาบ`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.4,
+          }
+        );
+        break;
+      }
+
+      case 'anti_fake': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] ระวังสกิลล่อ Fake`,
+            detail: `อย่าเพิ่งรีบหมุนทิ้งไซท์ตามเสียงหน้า ${chokePt.key}`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] คุมข่าว & Crossfire`,
+            detail: `เช็กข่าวให้ชัวร์ใน ${sitePt.key} จนกว่าจะเห็น Spike`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius,
+          }
+        );
+        break;
+      }
+
+      case 'mid_control': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] ระวังตีโอบจาก Mid`,
+            detail: `ปิด/ระวังมุมศัตรูไหลเข้าทางเชื่อม ${linkPt.key}`,
+            x: linkPt.x,
+            y: linkPt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] ชิงพื้นที่/บีบ Split`,
+            detail: `ยึดทางเข้า ${chokePt.key} คู่กับกลางเพื่อบีบ ${sitePt.key}`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.2,
+          }
+        );
+        break;
+      }
+
+      case 'man_down': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] ห้ามดวล 1v1 มุมเปิด`,
+            detail: `เลี่ยงการออกไปเสี่ยงตายเดี่ยวหน้า ${chokePt.key}`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] จุดรวม 4 คนเทรด`,
+            detail: `รวมกลุ่มเทรด 2v1 ที่ ${sitePt.key} ไม่แยกกันเล่น`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.5,
+          }
+        );
+        break;
+      }
+
+      case 'eco_stack': {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] ห้ามยิงไกลเสียเปรียบ`,
+            detail: `หลีกเลี่ยงการเปิดแลกระยะไกลหน้า ${chokePt.key}`,
+            x: chokePt.x,
+            y: chokePt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] ซุ่มมุมแคบชิงปืน`,
+            detail: `รวมกลุ่มซุ่มประชิดแถว ${linkPt.key} เพื่อรุมเอา Rifle`,
+            x: linkPt.x,
+            y: linkPt.y,
+            radius: baseRadius + 0.3,
+          }
+        );
+        break;
+      }
+
+      case 'fast_exec':
+      default: {
+        zones.push(
+          {
+            id: `dz-${site}-1`,
+            site,
+            kind: 'danger',
+            label: `[${site}] จุดซ้อนสูงต้อง Smoke`,
+            detail: `ปา Smoke ปิดเส้นเล็งทาง ${linkPt.key} ก่อนทีมวิ่งเข้า`,
+            x: linkPt.x,
+            y: linkPt.y,
+            radius: baseRadius,
+          },
+          {
+            id: `tz-${site}-1`,
+            site,
+            kind: 'target',
+            label: `[${site}] เป้าหมายเจาะเข้า`,
+            detail: `พุ่งเคลียร์และยึดพื้นที่ ${sitePt.key} พร้อมเทรดเป็นคู่`,
+            x: sitePt.x,
+            y: sitePt.y,
+            radius: baseRadius + 0.5,
+          }
+        );
+        break;
+      }
+    }
+  }
+
+  // On 2-site maps when intent specifically focuses on Mid control, add Mid anchor cleanly too
+  if (intent === 'mid_control' && midPt && siteAnchors.length <= 2) {
+    zones.push({
+      id: 'tz-mid-core',
+      site: 'Mid',
+      kind: 'target',
+      label: '[Mid] จุดชิงพื้นที่กลาง',
+      detail: `ใช้ Flash+สแกนชิง ${midPt.key} ต้นรอบเพื่อตัดการหมุนของทั้ง A และ B`,
+      x: midPt.x,
+      y: midPt.y,
+      radius: 7.5,
+    });
+  }
+
+  return resolveZoneCollisions(zones);
+}
+
 export async function requestLiveCoachAdvice(
   input: LiveCoachRequest
 ): Promise<QuickCounterStratResponse> {
@@ -384,73 +918,101 @@ export async function requestLiveCoachAdvice(
     throw new Error('กรุณาเลือก Tag พฤติกรรมศัตรู หรือพิมพ์สถานการณ์สั้นๆ ก่อนวิเคราะห์');
   }
 
-  await new Promise((r) => setTimeout(r, 140));
+  const rawSites = input.sites?.length ? input.sites : ['A', 'B'];
+  const isTdm = rawSites.includes('TDM');
+  const standardSites = isTdm ? ['A', 'B'] : rawSites;
+  const focusSite = detectFocusSite(situation, standardSites);
+
+  const siteAnchors = standardSites.map((s) => resolveSiteAnchor(s, input.callouts));
+  const focusBundle = siteAnchors.find((a) => a.site === focusSite) ?? siteAnchors[0];
+  const altBundle = siteAnchors.find((a) => a.site !== focusBundle.site) ?? siteAnchors[0];
+
+  const hasMidCallouts = input.callouts.some((c) => /mid/i.test(c.group) || /mid/i.test(c.key));
+  const midPt = hasMidCallouts
+    ? pickCalloutCoord(
+        input.callouts,
+        [/Mid\s*(Courtyard|Top|Plaza|Market|Tiles|Catwalk|Doors|Boiler|Window|Arena|Street|Piazza|Lane)?/i],
+        { key: 'Mid', x: 50, y: 50 }
+      )
+    : null;
+
+  const pivots = buildMidRoundPivots({
+    side: input.side,
+    momentum: input.momentum,
+    targetSite: focusBundle.sitePt.key,
+    altSite: altBundle.sitePt.key,
+    midSpot: midPt?.key ?? altBundle.linkPt.key,
+  });
+
+  // Try live server Gemini endpoint when GEMINI_API_KEY is configured; fallback gracefully on 503/offline
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 14_000);
+    const res = await fetch('/api/live-coach', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify(input),
+    });
+    window.clearTimeout(timer);
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        strategyName?: string;
+        momentum?: MatchMomentum;
+        enemyHabit?: string;
+        keyAdjustment?: string;
+        winCondition?: string;
+        iglVoiceCallout?: string;
+        zones?: MapZoneMarker[];
+      };
+
+      if (Array.isArray(data.zones) && data.zones.length > 0 && data.iglVoiceCallout) {
+        return {
+          strategyName: data.strategyName || `แผนแก้เกมด่วน (${mapName})`,
+          momentum: data.momentum ?? input.momentum,
+          enemyHabit: data.enemyHabit || '',
+          keyAdjustment: data.keyAdjustment || '',
+          winCondition: data.winCondition || '',
+          iglVoiceCallout: data.iglVoiceCallout,
+          zones: resolveZoneCollisions(
+            data.zones.map((z, idx) => ({
+              id: z.id || `${z.kind === 'target' ? 'tz' : 'dz'}-srv-${idx}`,
+              site: z.site || 'A',
+              kind: z.kind === 'target' ? 'target' : 'danger',
+              label: z.label,
+              detail: z.detail,
+              x: clampCoord(z.x, 9, 91),
+              y: clampCoord(z.y, 9, 91),
+              radius: Number(Math.min(10, Math.max(6, z.radius || 7.8)).toFixed(1)),
+            }))
+          ),
+          pivots,
+        };
+      }
+    }
+  } catch {
+    // Offline or no server API key -> use instant deterministic VCT multi-site generator below
+  }
+
+  await new Promise((r) => setTimeout(r, 110));
 
   const isAttack = input.side === 'attack';
-  const targetSite = input.sites?.at(0) || 'A';
-  const altSite = input.sites?.at(1) || 'B';
   const mapKey = mapName.toLowerCase().replace(/[^a-z]/g, '');
-
   const mapInfo: MapProBlueprint = VCT_MAP_BLUEPRINTS[mapKey] || {
-    keyChokes: [`${targetSite} Main`, 'Mid', `${altSite} Main`],
-    smokeSpotsA: [`${targetSite} Heaven & CT`],
-    smokeSpotsB: [`${altSite} Heaven & CT`],
-    opAngles: [`${targetSite} Long`, 'Mid'],
-    splitA: `คุม Mid บีบเข้า ${targetSite} พร้อมกัน 2 ทาง`,
-    splitB: `คุม Mid บีบเข้า ${altSite} พร้อมกัน 2 ทาง`,
-    retakePlan: `เข้าพร้อมกันจาก CT และทางเชื่อม ${targetSite}`,
+    keyChokes: siteAnchors.map((a) => a.chokePt.key),
+    smokeSpotsA: [`${focusBundle.site} Heaven & CT`],
+    smokeSpotsB: [`${altBundle.site} Heaven & CT`],
+    opAngles: [focusBundle.chokePt.key, midPt?.key ?? altBundle.chokePt.key],
+    splitA: `คุมทางเชื่อม บีบเข้า ${focusBundle.sitePt.key} พร้อมกัน 2 ทาง`,
+    splitB: `คุมทางเชื่อม บีบเข้า ${altBundle.sitePt.key} พร้อมกัน 2 ทาง`,
+    retakePlan: `เข้าพร้อมกันจาก CT และทางเชื่อม ${focusBundle.sitePt.key}`,
     postPlantSpot: `ปักเปิดมุมให้คุมได้จากระยะไกล`,
     flankWatch: `วางกับดักคุมทางอ้อมหลัง`,
   };
 
   const intent = analyzeTacticalIntent(tags, situation, input.economy, isAttack);
-
-  // Resolve real callout positions for Danger Zones (Red) and Target Zones (Green)
-  const siteAPt = pickCalloutCoord(input.callouts, [/^A\s+Site$/i, /A.*Site/i], {
-    key: `${targetSite} Site`,
-    x: 26,
-    y: 28,
-  });
-  const siteBPt = pickCalloutCoord(input.callouts, [/^B\s+Site$/i, /B.*Site/i, /C.*Site/i], {
-    key: `${altSite} Site`,
-    x: 74,
-    y: 30,
-  });
-  const midPt = pickCalloutCoord(input.callouts, [/Mid\s*(Courtyard|Top|Plaza|Market|Tiles|Catwalk|Doors|Boiler)?/i], {
-    key: mapInfo.keyChokes[0] || 'Mid',
-    x: 50,
-    y: 48,
-  });
-  const aMainPt = pickCalloutCoord(input.callouts, [/A\s*(Main|Long|Bath|Cave|Ramp|Rubble|Belt)/i], {
-    key: `${targetSite} Main`,
-    x: 25,
-    y: 52,
-  });
-  const bMainPt = pickCalloutCoord(input.callouts, [/B\s*(Main|Long|Hookah|Green|Tunnel|Garage)/i], {
-    key: `${altSite} Main`,
-    x: 75,
-    y: 52,
-  });
-  const aLinkPt = pickCalloutCoord(input.callouts, [/A\s*(Link|Short|Tree|Heaven|Screens|Bridge)/i], {
-    key: `${targetSite} Link`,
-    x: 36,
-    y: 36,
-  });
-  const bLinkPt = pickCalloutCoord(input.callouts, [/B\s*(Link|Market|Window|Elbow|Tower)/i], {
-    key: `${altSite} Link`,
-    x: 64,
-    y: 36,
-  });
-  const defPt = pickCalloutCoord(input.callouts, [/Def/i, /Spawn/i], {
-    key: 'CT Spawn',
-    x: 50,
-    y: 18,
-  });
-  const atkPt = pickCalloutCoord(input.callouts, [/Atk/i], {
-    key: 'Atk Lobby',
-    x: 50,
-    y: 80,
-  });
+  const tdmLanes = resolveTdmLanes(input.callouts);
 
   const momentumText =
     input.momentum === 'trailing'
@@ -461,197 +1023,138 @@ export async function requestLiveCoachAdvice(
 
   const enemyNames = input.enemyTeam.map((e) => e.name).filter(Boolean);
   const enemyTagNote = enemyNames.length > 0 ? ` (${enemyNames.slice(0, 2).join('/')})` : '';
+  const allSitesLabel = isTdm ? 'ซ้าย/กลาง/ขวา' : standardSites.join('/');
+  const focusChoke = focusBundle.chokePt.key;
+  const focusSiteName = focusBundle.sitePt.key;
+  const altSiteName = altBundle.sitePt.key;
+  const midLabel = midPt?.key ?? focusBundle.linkPt.key;
 
   let strategyName = '';
   let enemyHabit = '';
   let keyAdjustment = '';
   let winCondition = '';
   let voiceCore = '';
-  let zones: MapZoneMarker[] = [];
 
   switch (intent) {
-    case 'enemy_push': {
-      strategyName = `แก้ทางศัตรูชอบดันสวน (${mapName})`;
-      enemyHabit = `ศัตรูใจร้อนชอบดันหน้าประตู ${aMainPt.key} / ${midPt.key} ต้นรอบเพื่อชิงคิลฟรี${enemyTagNote}`;
-      keyAdjustment = `หยุดรอ Hold Default 10–15 วิแรกหน้าทางเข้า แล้ว${momentumText}ซ้อนเป้าดักกินคิลตัวดัน`;
-      winCondition = `ดักเก็บตัวดันสวนให้ได้ก่อน 1 คน แล้วเร่งเข้าไซท์ฝั่งนั้นทันที (5v4)`;
-      voiceCore = `หยุดนิ่งก่อน 10 วิแรก! ตั้งเป้าคู่หน้า ${aMainPt.key} กับ ${midPt.key} รอกินตัวดันสวน ได้คิลปุ๊บสวนเข้าไซท์เลย`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: จุดศัตรูดันสวน', detail: `ศัตรูมักโถมออกมาเช็ก ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 9 },
-        { id: 'dz-2', kind: 'danger', label: 'อันตราย: ดันสวน Mid', detail: `ระวังตัวโผล่เร็วตรง ${midPt.key}`, x: midPt.x, y: midPt.y, radius: 8 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: ไซท์หลังตัวดันตาย', detail: `พอตัดตัวดันได้ ให้เจาะ ${siteAPt.key} ทันที`, x: siteAPt.x, y: siteAPt.y, radius: 10 },
-        { id: 'tz-2', kind: 'target', label: 'จุดดักซ้อนเทรด (Safe Trap)', detail: `จับคู่ซ้อนรอหน้า ${aMainPt.key}`, x: clamp((aMainPt.x + atkPt.x) / 2), y: clamp((aMainPt.y + atkPt.y) / 2), radius: 7.5 },
-      ];
+    case 'enemy_push':
+      strategyName = `แก้ทางดันสวนครบทุกไซท์ (${allSitesLabel})`;
+      enemyHabit = `ศัตรูชอบดันหน้าประตู ${siteAnchors.map((a) => a.chokePt.key).join(' / ')} ต้นรอบเพื่อชิงคิลฟรี${enemyTagNote}`;
+      keyAdjustment = `หยุด Hold Default 10–15 วิแรกหน้าทุกทางเข้า แล้ว${momentumText}ซ้อนเป้าดักกินคิลตัวดัน`;
+      winCondition = `ดักเก็บตัวดันสวนให้ได้ก่อน 1 คน แล้วสวนเจาะไซท์ฝั่งนั้นทันที (5v4)`;
+      voiceCore = `หยุดนิ่งก่อน 10 วิแรก! ตั้งเป้าซ้อนทุกหน้าประตู (${focusChoke} / ${altBundle.chokePt.key}) รอกินตัวดันสวน ได้คิลแล้วสวนเข้าเลย`;
       break;
-    }
 
-    case 'enemy_stack': {
-      strategyName = `ฉีกแนวซ้อนไซท์หนา (${mapName})`;
-      enemyHabit = `ศัตรูทิ้งอีกฝั่งโล่งเพื่อรวมตัวซ้อนไซท์ ${siteAPt.key} หนาแน่น 3–4 คน${enemyTagNote}`;
-      keyAdjustment = `ส่ง 1 คนปาเสียงหลอกหน้า ${aMainPt.key} แล้วอีก 4 คนเดินเงียบหมุนไปเจาะ ${siteBPt.key} + ${bLinkPt.key}`;
-      winCondition = `เจาะเข้า ${siteBPt.key} ก่อนตัวซ้อนหมุนทัน ปิด CT แล้วปัก Spike ให้เร็ว`;
-      voiceCore = `มันซ้อน ${siteAPt.key} หนา! ส่ง 1 คนปาเสียงหลอกหน้า ${aMainPt.key} ที่เหลือเดินเงียบไปเจาะ ${siteBPt.key} พร้อมกัน!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: ซ้อนไซท์หนา 3-4 คน', detail: `เลี่ยงการบุกชนตรงๆ ที่ ${siteAPt.key}`, x: siteAPt.x, y: siteAPt.y, radius: 11 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: ไซท์โล่งควรเจาะเข้า', detail: `ศัตรูเฝ้าบางมาก รีบปักที่ ${siteBPt.key}`, x: siteBPt.x, y: siteBPt.y, radius: 10.5 },
-        { id: 'tz-2', kind: 'target', label: 'ทางเจาะรอง: ตีโอบทางเชื่อม', detail: `บีบเข้าทาง ${bLinkPt.key} ตัดตัวซ้อน`, x: bLinkPt.x, y: bLinkPt.y, radius: 8 },
-      ];
+    case 'enemy_stack':
+      strategyName = `ฉีกแนวซ้อนไซท์ (${focusBundle.site} หนา -> เจาะไซท์อื่น)`;
+      enemyHabit = `ศัตรูมักรวมตัวซ้อน ${focusSiteName} 3–4 คน แล้วปล่อยไซท์ที่เหลือโล่ง${enemyTagNote}`;
+      keyAdjustment = `ส่ง 1 คนปาสกิลหลอกหน้า ${focusChoke} แล้วอีก 4 คนเดินเงียบหมุนไปเจาะ ${altSiteName}`;
+      winCondition = `เจาะเข้าไซท์ฝั่งโล่งก่อนตัวซ้อนหมุนทัน ปิดทางเชื่อมแล้วปัก Spike ให้เร็ว`;
+      voiceCore = `มันซ้อน ${focusSiteName} หนา! ส่ง 1 คนปาสกิลหลอกหน้า ${focusChoke} ที่เหลือเดินเงียบหมุนไปเจาะ ${altSiteName} พร้อมกัน!`;
       break;
-    }
 
-    case 'enemy_retake': {
-      strategyName = isAttack ? `ปิดเกม Post-Plant กันรีเทค` : `รวมพล Retake ตัดกำลัง`;
+    case 'enemy_retake':
+      strategyName = isAttack ? `คุม Post-Plant กันรีเทค (${allSitesLabel})` : `รวมพล Retake พร้อมกัน (${allSitesLabel})`;
       enemyHabit = isAttack
-        ? `ศัตรูยอมปล่อยไซท์ง่าย แล้วรวม 4–5 คนบุก Retake พร้อมสกิลจากทาง ${defPt.key}${enemyTagNote}`
-        : `ศัตรูชอบปักแล้วถอยคุมมุมไกล รอตัดคนเดินเข้ารีเทคทีละคน${enemyTagNote}`;
+        ? `ศัตรูปล่อยไซท์ง่าย แล้วรวม 4–5 คนบุก Retake พร้อมสกิลจากทางเชื่อม/CT${enemyTagNote}`
+        : `ศัตรูชอบปัก Spike แล้วถอยคุมมุมไกล รอตัดคนเดินเข้ารีเทคทีละคน${enemyTagNote}`;
       keyAdjustment = isAttack
-        ? `ปัก Spike จุดเปิด (Open Plant) แล้วถอยออกมาดักมุมลึกนอกไซท์ ห้ามยืนอุดในไซท์ให้โดนสกิลไล่`
-        : `รอเพื่อนครบแล้วนับ 3-2-1 เข้าพร้อมกัน 2 ทาง (${defPt.key} + ${aLinkPt.key}) พร้อม Smoke คลุม Spike`;
+        ? `ปัก Spike จุดเปิด (Open Plant) แล้วถอยคุมมุมลึกนอกไซท์ ห้ามยืนอุดให้โดนสกิลไล่`
+        : `รอเพื่อนครบแล้วนับ 3-2-1 เข้าพร้อมกัน 2 ทางทุกไซท์ พร้อม Smoke คลุม Spike`;
       winCondition = isAttack
         ? `บังคับให้ศัตรูต้องเดินฝ่า Smoke เข้ามากู้ แล้วช่วยกันยิง Crossfire ตัดเวลา`
         : `ยึดพื้นที่ขอบไซท์และปิดมุม Lineup ให้ได้ก่อนแตะกู้ Spike`;
       voiceCore = isAttack
-        ? `ปัก ${siteAPt.key} แบบเปิดมุมแล้วถอยออกมา ${aMainPt.key} เลย! อย่าตายในไซท์ เก็บสกิลไว้ถ่วงเวลากู้!`
-        : `ห้ามเข้าทีละคน! รอรวมครบแล้วนับ 3-2-1 เข้า ${siteAPt.key} สองทางพร้อม Smoke คลุม Spike!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: เส้นทางทีม Retake', detail: `ศัตรูโถมกลับมาพร้อมสกิลทาง ${defPt.key}`, x: defPt.x, y: defPt.y, radius: 9.5 },
-        { id: 'dz-2', kind: 'danger', label: 'จุดอันตราย: มุมอับในไซท์', detail: `อย่ายืนแออัดในมุมแคบตรง ${aLinkPt.key}`, x: aLinkPt.x, y: aLinkPt.y, radius: 7.5 },
-        { id: 'tz-1', kind: 'target', label: 'จุดชนะ: ปัก/คุม Post-Plant เปิดมุม', detail: `คุมมุมยิงกว้างใส่ ${siteAPt.key}`, x: siteAPt.x, y: siteAPt.y, radius: 9.5 },
-        { id: 'tz-2', kind: 'target', label: 'พื้นที่ได้เปรียบ: จุดยืนถ่วงเวลา', detail: `ถอยมาคุมระยะปลอดภัยตรง ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 8 },
-      ];
+        ? `ปักแบบเปิดมุมแล้วถอยออกมาคุมข้างนอกเลย! อย่าตายในไซท์ เก็บสกิลไว้ถ่วงเวลากู้!`
+        : `ห้ามเข้าทีละคน! รอรวมครบแล้วนับ 3-2-1 เข้าสองทางพร้อม Smoke คลุม Spike!`;
       break;
-    }
 
-    case 'anti_op': {
-      strategyName = `ปิดตา Operator มุมยาว (${mapName})`;
-      enemyHabit = `ศัตรูถือ Operator ยืนดักยิงนัดแรกตรง ${mapInfo.opAngles[0]} และ ${aMainPt.key}${enemyTagNote}`;
-      keyAdjustment = `ห้าม Dry Peek ตัวเปล่า! ลง Smoke/Flash บังเส้นเล็ง แล้วบีบเข้าทางแคบ ${midPt.key} หรือ ${bLinkPt.key}`;
+    case 'anti_op':
+      strategyName = `ปิดมุม Operator ทุกไซท์ (${allSitesLabel})`;
+      enemyHabit = `ศัตรูถือ Operator ส่องนัดแรกมุมยาวหน้า ${siteAnchors.map((a) => a.chokePt.key).join(' / ')}${enemyTagNote}`;
+      keyAdjustment = `ห้าม Dry Peek ตัวเปล่าเด็ดขาด! ลง Smoke/Flash บังเส้นเล็ง แล้วบีบเข้าทางแคบหรือทางเชื่อม`;
       winCondition = `ทำให้ Operator ยิงฟรีไม่ได้และต้องถอยทิ้งมุม จากนั้นบุกรุมเทรดระยะใกล้`;
-      voiceCore = `ห้ามโผล่มุมยาวตัวเปล่า! รอ Smoke ปิด ${aMainPt.key} กับ Flash เปิดก่อน แล้วเบียดเข้าทางแคบ ${midPt.key}!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: เส้นเล็ง Operator', detail: `ห้ามเดินเช็กตัวเปล่าตรง ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 9.5 },
-        { id: 'dz-2', kind: 'danger', label: 'อันตราย: มุมสไนเปอร์ซ้อน', detail: `ระวัง Op ส่องไกลจาก ${aLinkPt.key}`, x: aLinkPt.x, y: aLinkPt.y, radius: 8 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: เส้นทางระยะประชิด', detail: `เจาะทาง ${midPt.key} บีบระยะใกล้`, x: midPt.x, y: midPt.y, radius: 9 },
-        { id: 'tz-2', kind: 'target', label: 'ช่องโหว่: ไซท์ที่ Op คุมไม่ถึง', detail: `สลับเจาะเข้า ${siteBPt.key}`, x: siteBPt.x, y: siteBPt.y, radius: 10 },
-      ];
+      voiceCore = `ห้ามโผล่มุมยาวตัวเปล่า! รอ Smoke ปิดมุมสไนเปอร์กับ Flash เปิดก่อน แล้วเบียดเข้าทางแคบ!`;
       break;
-    }
 
-    case 'anti_flank': {
-      strategyName = `ล็อกหลังดักตัวตุ๋ย (${mapName})`;
-      enemyHabit = `ศัตรูชอบวิ่งอ้อมหลังมาเก็บตี้เราตอนกำลังบุกหรือหมุนไซท์จากทาง ${bMainPt.key}${enemyTagNote}`;
-      keyAdjustment = `วางกับดัก + ทิ้ง 1 คนรอเช็กหลังนิ่งๆ 10 วิแรก ส่วน 4 คนที่เหลือเร่งเข้า ${siteAPt.key} ให้ไว`;
+    case 'anti_flank':
+      strategyName = `ล็อกหลังกันตุ๋ยครบทุกเลน (${allSitesLabel})`;
+      enemyHabit = `ศัตรูชอบวิ่งอ้อมหลังมาเก็บตี้เราตอนกำลังบุกหรือหมุนไซท์จากทาง ${altBundle.chokePt.key}${enemyTagNote}`;
+      keyAdjustment = `วางกับดักกันหลังทุกเลน + ทิ้ง 1 คนเช็กหลัง 10 วิ ส่วน 4 คนที่เหลือเร่งเข้า ${focusSiteName}`;
       winCondition = `ตัดตัวล้วงหลังให้ได้ก่อน 1 คน หรือปิดไซท์ให้ไวก่อนอีกฝั่งอ้อมถึงหลัง`;
-      voiceCore = `ระวังมันอ้อมหลัง! ทิ้ง 1 คนรอเช็กหลังตรง ${bMainPt.key} 10 วิ ที่เหลือสกิลครบแล้วเข้า ${siteAPt.key} เลย!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: จุดศัตรูอ้อมตุ๋ยหลัง', detail: `เส้นอ้อมหลังยอดฮิตจาก ${bMainPt.key}`, x: bMainPt.x, y: bMainPt.y, radius: 9.5 },
-        { id: 'tz-1', kind: 'target', label: 'จุดดักเก็บตัวตุ๋ย', detail: `ซุ่มรอเช็กหลังหน้า ${atkPt.key}`, x: clamp((bMainPt.x + atkPt.x) / 2), y: clamp((bMainPt.y + atkPt.y) / 2), radius: 8 },
-        { id: 'tz-2', kind: 'target', label: 'ช่องโหว่: เร่งเข้าไซท์ 4v4', detail: `เมื่อตัวอ้อมไม่อยู่ไซท์ รีบเจาะ ${siteAPt.key}`, x: siteAPt.x, y: siteAPt.y, radius: 10 },
-      ];
+      voiceCore = `ระวังมันอ้อมหลัง! วางสายกันหลังแล้วรอเช็ก 10 วิ ที่เหลือสกิลครบแล้วเข้า ${focusSiteName} เลย!`;
       break;
-    }
 
-    case 'break_traps': {
-      strategyName = `พังกับดัก & Split สองทาง`;
-      enemyHabit = `Sentinel ศัตรูวางสาย/ป้อมดักหนาแน่นหน้า ${aMainPt.key} เพื่อหยุดเกมบุกของเรา${enemyTagNote}`;
-      keyAdjustment = `ใช้สกิลพังสายก่อนเดินเข้า หรือสลับไปทำ Split 2 ทางผ่าน ${midPt.key} เข้า ${siteBPt.key}`;
+    case 'break_traps':
+      strategyName = `พังกับดัก & Split สองทาง (${allSitesLabel})`;
+      enemyHabit = `Sentinel ศัตรูวางสาย/ป้อมดักหนาแน่นหน้าประตู Main ของทุกไซท์${enemyTagNote}`;
+      keyAdjustment = `ใช้สกิลพังสายหน้า ${focusChoke} ก่อนเข้า หรือบีบ Split 2 ทางผ่านทางเชื่อมเข้า ${altSiteName}`;
       winCondition = `เคลียร์กับดักก่อนเปิดทาง และบีบให้ Sentinel ต้องหันรับ 2 ทิศทางพร้อมกัน`;
-      voiceCore = `อย่าวิ่งชนสายที่ ${aMainPt.key}! เคลียร์กับดักให้แตกก่อน หรือสลับไปเจาะ ${midPt.key} เข้า ${siteBPt.key} พร้อมกัน!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: ดงกับดัก Cypher/KJ', detail: `สายและป้อมแน่นมากหน้า ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 9.5 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: เจาะ Split ทางกลาง', detail: `อ้อมกับดักเข้าทาง ${midPt.key}`, x: midPt.x, y: midPt.y, radius: 8.5 },
-        { id: 'tz-2', kind: 'target', label: 'ช่องโหว่: ไซท์ฝั่งตรงข้าม', detail: `บีบเข้า ${siteBPt.key} ลดแรงต้าน`, x: siteBPt.x, y: siteBPt.y, radius: 10 },
-      ];
+      voiceCore = `อย่าวิ่งชนสาย! เคลียร์กับดักให้แตกก่อน หรือสลับไป Split ผ่านทางเชื่อมเข้า ${altSiteName} พร้อมกัน!`;
       break;
-    }
 
-    case 'anti_rush': {
-      strategyName = `ชะลอเกมโถม 5 คน (Anti-Rush)`;
-      enemyHabit = `ฝ่ายบุกรวม 5 คนวิ่งชาร์จเข้าประตู ${aMainPt.key} พร้อม Flash ตั้งแต่ต้นรอบ${enemyTagNote}`;
-      keyAdjustment = `ได้ยินเสียงวิ่งให้ปา Smoke + Molly ขวางประตูทันที แล้วถอยไปตั้ง Crossfire มุมลึกใน ${siteAPt.key}`;
-      winCondition = `ชะลอหัวขบวนให้แตกแถวและรอเพื่อนจาก ${midPt.key} หมุนมาตีขนาบข้าง`;
-      voiceCore = `มันชาร์จเร็วแน่นอน! ได้ยินเสียงปุ๊บปา Smoke+ไฟขวาง ${aMainPt.key} แล้วถอยมายิงซ้อนกันลึกๆ ห้ามตายฟรี!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: จุดโถม 5 คน', detail: `ห้ามยืนดวลหน้าประตู ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 10 },
-        { id: 'tz-1', kind: 'target', label: 'จุดตั้งรับได้เปรียบ: Crossfire ลึก', detail: `ถอยรุมยิงซ้อนใน ${siteAPt.key}`, x: siteAPt.x, y: siteAPt.y, radius: 9.5 },
-        { id: 'tz-2', kind: 'target', label: 'จุดหมุนตีขนาบ (Flank Angle)', detail: `ตัว Mid โผล่ตัดท้ายขบวนทาง ${aLinkPt.key}`, x: aLinkPt.x, y: aLinkPt.y, radius: 8 },
-      ];
+    case 'anti_rush':
+      strategyName = `ชะลอเกมโถม 5 คน (${allSitesLabel})`;
+      enemyHabit = `ฝ่ายบุกรวม 5 คนวิ่งชาร์จเข้าประตู Main ตั้งแต่ต้นรอบพร้อม Flash${enemyTagNote}`;
+      keyAdjustment = `ได้ยินเสียงวิ่งฝั่งไหนให้ปา Smoke + Molly ขวางทันที แล้วถอยไปตั้ง Crossfire มุมลึกในไซท์`;
+      winCondition = `ชะลอหัวขบวนให้แตกแถวและรอเพื่อนจากไซท์อื่น/กลางหมุนมาตีขนาบข้าง`;
+      voiceCore = `มันชาร์จเร็วแน่นอน! ได้ยินเสียงปุ๊บปา Smoke+ไฟขวางประตู แล้วถอยมายิงซ้อนกันลึกๆ ห้ามตายฟรี!`;
       break;
-    }
 
-    case 'anti_fake': {
-      strategyName = `จับทางหลอก Fake (Info Hold)`;
-      enemyHabit = `ศัตรูชอบปาสกิลหลอกเสียงดังฝั่ง ${aMainPt.key} เพื่อล่อให้เราหมุนทิ้งอีกไซท์${enemyTagNote}`;
-      keyAdjustment = `ห้ามทิ้งไซท์จนกว่าจะเห็น Spike! ให้ตัวฝั่งเงียบ (${bMainPt.key}) ดันเช็กข่าวหน้าประตู`;
+    case 'anti_fake':
+      strategyName = `จับทางหลอก Fake (${allSitesLabel})`;
+      enemyHabit = `ศัตรูชอบปาสกิลเสียงดังฝั่ง ${focusChoke} เพื่อล่อให้เราหมุนทิ้งอีกไซท์${enemyTagNote}`;
+      keyAdjustment = `ห้ามทิ้งไซท์จนกว่าจะเห็น Spike! ให้ตัวฝั่งเงียบดันเช็กข่าวหน้าประตู`;
       winCondition = `จับได้ว่าอีกฝั่งว่างแล้วหมุนดักไซท์เป้าหมายจริงก่อนศัตรูทันปัก Spike`;
-      voiceCore = `อย่าเพิ่งหมุนตามเสียงแฟลชที่ ${aMainPt.key}! เฝ้าไซท์ไว้ก่อนจนกว่าจะเห็น Spike ให้ฝั่ง ${bMainPt.key} ดันเช็กข่าว!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: จุดล่อเสียง Fake', detail: `มักปาสกิลหลอกหน้า ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 9 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: ดันเช็กข่าวฝั่งเงียบ', detail: `เดินเช็กพื้นที่หน้า ${bMainPt.key}`, x: bMainPt.x, y: bMainPt.y, radius: 8.5 },
-        { id: 'tz-2', kind: 'target', label: 'จุดยืนกลางอ่านเกม', detail: `คุมทางเชื่อมจาก ${midPt.key}`, x: midPt.x, y: midPt.y, radius: 8 },
-      ];
+      voiceCore = `อย่าเพิ่งหมุนตามเสียงแฟลช! เฝ้าไซท์ไว้ก่อนจนกว่าจะเห็น Spike ให้ฝั่งเงียบดันเช็กข่าว!`;
       break;
-    }
 
-    case 'mid_control': {
-      strategyName = `ชิงพื้นที่ Mid ตัดเส้นหมุนเกม`;
-      enemyHabit = `อีกฝั่งคุม ${midPt.key} ได้ทุกรอบ ทำให้ตีโอบเข้าไซท์จากทางเชื่อมได้อิสระ${enemyTagNote}`;
-      keyAdjustment = `นัด 2 คนเปิด Flash + สแกนชิง ${midPt.key} ตั้งแต่ 3 วินาทีแรก พร้อม Smoke ปิดทางเชื่อม`;
-      winCondition = `ยึด ${midPt.key} คืนได้เพื่อตัดการหมุนเกมและสร้างทางเลือกบุก/ซ้อน 2 ทาง`;
-      voiceCore = `รอบนี้ชิง ${midPt.key} เลย! 2 คนเปิดสแกน+Flash พร้อมกันต้นรอบ ยึดตรงกลางได้เกมเป็นของเรา!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: ศัตรูคุม Mid ไว้', detail: `ระวังมุมส่องและ Flash สวนตรง ${midPt.key}`, x: midPt.x, y: midPt.y, radius: 9.5 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: ทางบีบเข้า A Link', detail: `ยึด Mid แล้วเจาะเข้า ${aLinkPt.key}`, x: aLinkPt.x, y: aLinkPt.y, radius: 8.5 },
-        { id: 'tz-2', kind: 'target', label: 'ช่องโหว่: ทางบีบเข้า B Link', detail: `หรือสลับบีบเข้า ${bLinkPt.key}`, x: bLinkPt.x, y: bLinkPt.y, radius: 8.5 },
-      ];
+    case 'mid_control':
+      strategyName = `ชิง Mid ตัดเส้นหมุนทั้งแมพ (${allSitesLabel})`;
+      enemyHabit = `อีกฝั่งคุม ${midLabel} ได้ทุกรอบ ทำให้ไหลเข้าทางเชื่อมทุกไซท์ได้อิสระ${enemyTagNote}`;
+      keyAdjustment = `นัด 2 คนเปิด Flash + สแกนชิง ${midLabel} ตั้งแต่ 3 วิแรก พร้อมปิดทางเชื่อมทุกไซท์`;
+      winCondition = `ยึดพื้นที่กลางคืนเพื่อตัดการหมุนเกมและสร้างทางเลือกบีบ 2 ทิศทาง`;
+      voiceCore = `รอบนี้ชิง ${midLabel} เลย! 2 คนเปิดสแกน+Flash พร้อมกันต้นรอบ ยึดตรงกลางได้ทั้งแมพเป็นของเรา!`;
       break;
-    }
 
-    case 'man_down': {
-      strategyName = `แผน 4v5 รวมกลุ่มเทรดคิล`;
+    case 'man_down':
+      strategyName = `แผน 4v5 รวมกลุ่มเทรดคิล (${allSitesLabel})`;
       enemyHabit = `ศัตรูอาศัยความได้เปรียบตัวผู้เล่นเดินบีบเข้าหาพื้นที่โล่ง${enemyTagNote}`;
       keyAdjustment = isAttack
-        ? `อย่ารอช้า! รวม 4 คนทุ่มสกิลทั้งหมดเจาะเข้า ${siteBPt.key} ทันทีก่อนอีกฝั่งมาซ้อน`
-        : `เลิกเช็กหน้าประตู ถอยรวม 3–4 คนซ้อนไซท์เดียว (Gamble Stack) เพื่อรุมยิงเอาตัวคืน`;
+        ? `อย่ารอช้า! รวม 4 คนทุ่มสกิลเจาะเข้า ${altSiteName} ทันทีก่อนอีกฝั่งมาซ้อน`
+        : `เลิกเช็กหน้าประตู ถอยรวม 3–4 คนซ้อนไซท์เดียวเพื่อรุมยิงเอาตัวคืน`;
       winCondition = `สร้างไฟต์ 2v1 ให้ได้เพื่อตีจำนวนคนกลับมาเป็น 4v4 หรือ 3v3`;
       voiceCore = isAttack
-        ? `คนเราน้อยกว่าห้ามแยก! รวมตัวเข้า ${siteBPt.key} ทันทีด้วยสกิลที่มี ทุ่มหมดหน้าตัก!`
-        : `ถอยรวมกันใน ${siteAPt.key} ห้ามเดินออกไปตายเดี่ยว รอเล่นรุมยิงทีเดียว!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: ห้ามดวล 1v1 มุมเปิด', detail: `เลี่ยงการปะทะเดี่ยวตรง ${aMainPt.key}`, x: aMainPt.x, y: aMainPt.y, radius: 9 },
-        { id: 'tz-1', kind: 'target', label: 'จุดรวมพล: รวมพลังเข้าทำ/ซ้อน', detail: `รวม 4 คนที่ ${isAttack ? siteBPt.key : siteAPt.key}`, x: isAttack ? siteBPt.x : siteAPt.x, y: isAttack ? siteBPt.y : siteAPt.y, radius: 10.5 },
-      ];
+        ? `คนเราน้อยกว่าห้ามแยก! รวมตัวเข้า ${altSiteName} ทันทีด้วยสกิลที่มี ทุ่มหมดหน้าตัก!`
+        : `ถอยรวมกันในไซท์เดียว ห้ามเดินออกไปตายเดี่ยว รอเล่นรุมยิงทีเดียว!`;
       break;
-    }
 
-    case 'eco_stack': {
-      strategyName = `แผนประหยัดงบ รุมชิงปืน (Eco/Pistol)`;
+    case 'eco_stack':
+      strategyName = `แผน Eco รุมซุ่มชิงปืน (${allSitesLabel})`;
       enemyHabit = `ศัตรูถือปืนยาวได้เปรียบระยะไกล และมักเช็กมุมไม่ละเอียดเวลาทีมเรา Eco${enemyTagNote}`;
-      keyAdjustment = `ห้ามดวลระยะไกล! รวมกลุ่ม 3–4 คนซุ่มมุมแคบหน้า ${midPt.key} หรือ ${aMainPt.key} เพื่อรุมยิงชิงปืน`;
-      winCondition = `เก็บปืน Rifle ศัตรูให้ได้อย่างน้อย 1–2 กระบอก แล้วค่อยเปลี่ยนจังหวะเข้าไซท์`;
-      voiceCore = `ปืนเราสั้นกว่า ห้ามยิงไกล! รวม 4 คนซุ่มมุมแคบตรง ${midPt.key} รุมยิงเอาปืน Rifle มันมาเล่นต่อ!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: มุมเปิดระยะไกล', detail: `ห้ามยืนยิงสู้ระยะไกลตรง ${bMainPt.key}`, x: bMainPt.x, y: bMainPt.y, radius: 9.5 },
-        { id: 'tz-1', kind: 'target', label: 'จุดได้เปรียบ: ซุ่มระยะประชิด', detail: `รวมกลุ่มดักชิงปืนในมุมแคบ ${midPt.key}`, x: midPt.x, y: midPt.y, radius: 9 },
-      ];
+      keyAdjustment = `ห้ามดวลระยะไกล! รวม 3–4 คนซุ่มมุมแคบตรงทางเชื่อมหรือมุมอับไซท์เพื่อรุมชิงปืน`;
+      winCondition = `เก็บปืน Rifle ศัตรูให้ได้อย่างน้อย 1–2 กระบอก แล้วค่อยเปลี่ยนจังหวะเล่นต่อ`;
+      voiceCore = `ปืนเราสั้นกว่า ห้ามยิงไกล! รวม 4 คนซุ่มมุมแคบรุมยิงเอาปืน Rifle มันมาเล่นต่อ!`;
       break;
-    }
 
     case 'fast_exec':
-    default: {
-      strategyName = `เข้าทำเร็วตัดจังหวะ (${targetSite} Execute)`;
-      enemyHabit = `ศัตรูตั้งรับมาตรฐานใน ${siteAPt.key} แต่หมุนตัวช่วยช้าถ้าโดนกดดันเร็ว${enemyTagNote}`;
-      keyAdjustment = `ลง Smoke ปิด ${mapInfo.smokeSpotsA[0]} สแกนมุมซ้อน แล้วพุ่งเข้า ${siteAPt.key} พร้อมกันใน 5 วิ`;
-      winCondition = `ยึดพื้นที่วาง Spike ก่อนตัวซ้อนหมุนถึง แล้วถอยคุม Post-Plant เป็นคู่`;
-      voiceCore = `รอบนี้เข้า ${siteAPt.key} เร็ว! Smoke ปิดมุมสูง Flash เปิดหน้าแล้ววิ่งตามตัวเปิดเข้าพร้อมกันเลย!`;
-      zones = [
-        { id: 'dz-1', kind: 'danger', label: 'อันตราย: จุดซ้อนมุมสูง/CT', detail: `ต้องปา Smoke ปิดเส้นเล็งทาง ${aLinkPt.key}`, x: aLinkPt.x, y: aLinkPt.y, radius: 8.5 },
-        { id: 'tz-1', kind: 'target', label: 'ช่องโหว่: พื้นที่เป้าหมายเจาะเข้า', detail: `พุ่งยึดพื้นที่วาง Spike ใน ${siteAPt.key}`, x: siteAPt.x, y: siteAPt.y, radius: 10.5 },
-        { id: 'tz-2', kind: 'target', label: 'เส้นทางเสริม: บีบจาก Mid', detail: `ส่ง 1–2 คนกดดันทาง ${midPt.key}`, x: midPt.x, y: midPt.y, radius: 8 },
-      ];
+    default:
+      strategyName = `อ่านเกมครบทุกไซท์ & เข้าทำเร็ว (${allSitesLabel})`;
+      enemyHabit = `ศัตรูตั้งรับกระจายตาม ${allSitesLabel} และหมุนช้าเมื่อโดนปาควันปิดมุมสูงพร้อมกัน${enemyTagNote}`;
+      keyAdjustment = `ปิด Smoke มุมสูง (${mapInfo.smokeSpotsA[0]}) สแกนเคลียร์แล้วพุ่งเข้า ${focusSiteName} พร้อมกันใน 5 วิ`;
+      winCondition = `ยึดจุดปัก Spike ก่อนตัวซ้อนหมุนถึง แล้วคุม Crossfire เป็นคู่`;
+      voiceCore = `รอบนี้เข้า ${focusSiteName} เร็ว! Smoke ปิดมุมสูง Flash เปิดหน้าแล้ววิ่งตามตัวเปิดเข้าพร้อมกันเลย!`;
       break;
-    }
   }
+
+  const zones = buildMultiSiteZonesForIntent({
+    intent,
+    isAttack,
+    isTdm,
+    siteAnchors,
+    tdmLanes,
+    midPt,
+    focusSite,
+  });
 
   return {
     strategyName,
@@ -661,12 +1164,7 @@ export async function requestLiveCoachAdvice(
     winCondition,
     iglVoiceCallout: formatVoiceByMomentum(input.momentum, voiceCore),
     zones,
-    pivots: buildMidRoundPivots({
-      side: input.side,
-      momentum: input.momentum,
-      targetSite: siteAPt.key,
-      altSite: siteBPt.key,
-      midSpot: midPt.key,
-    }),
+    pivots,
   };
 }
+

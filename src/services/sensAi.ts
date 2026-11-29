@@ -1,5 +1,7 @@
 export type TestMode = 'quick' | 'standard' | 'pro';
 
+export const STAGE_COUNT = 5;
+
 export interface TestModeMeta {
   id: TestMode;
   label: string;
@@ -9,31 +11,28 @@ export interface TestModeMeta {
   badge: string;
 }
 
+function buildTestMode(
+  id: TestMode,
+  name: string,
+  stageDurationSec: number,
+  detail: string,
+  badge: string
+): TestModeMeta {
+  const totalDurationSec = stageDurationSec * STAGE_COUNT;
+  return {
+    id,
+    label: `${name} (${totalDurationSec} วิ)`,
+    stageDurationSec,
+    totalDurationSec,
+    description: `ด่านละ ${stageDurationSec} วินาที · ${STAGE_COUNT} ด่านรวม ${totalDurationSec} วิ · ${detail}`,
+    badge,
+  };
+}
+
 export const TEST_MODES: Record<TestMode, TestModeMeta> = {
-  quick: {
-    id: 'quick',
-    label: 'Quick (45 วิ)',
-    stageDurationSec: 15,
-    totalDurationSec: 45,
-    description: 'ด่านละ 15 วินาที · เช็กด่วนระหว่างรอคิว',
-    badge: 'เช็กด่วน',
-  },
-  standard: {
-    id: 'standard',
-    label: 'Standard (90 วิ)',
-    stageDurationSec: 30,
-    totalDurationSec: 90,
-    description: 'ด่านละ 30 วินาที · ค่าเริ่มต้น — แนะนำ',
-    badge: 'แนะนำ',
-  },
-  pro: {
-    id: 'pro',
-    label: 'Pro (135 วิ)',
-    stageDurationSec: 45,
-    totalDurationSec: 135,
-    description: 'ด่านละ 45 วินาที · วิเคราะห์ละเอียด วัดความนิ่งระยะยาว',
-    badge: 'แม่นยำสูงสุด',
-  },
+  quick: buildTestMode('quick', 'Quick', 15, 'เช็กด่วนระหว่างรอคิว', 'เช็กด่วน'),
+  standard: buildTestMode('standard', 'Standard', 30, 'ค่าเริ่มต้น — แนะนำ', 'แนะนำ'),
+  pro: buildTestMode('pro', 'Pro', 45, 'วิเคราะห์ละเอียด วัดความนิ่งระยะยาว', 'แม่นยำสูงสุด'),
 };
 
 export interface SensTestStats {
@@ -59,6 +58,27 @@ export interface SensTestStats {
   switchAccuracyPct: number;
   switchTargetsHit: number;
   switchTotalShots: number;
+
+  // Stage 4: Recoil Control & Burst
+  recoilStabilityPct: number; // Vertical stability inside center target (%)
+  recoilUnderPullPct: number; // Drifted high above center (%)
+  recoilOverPullPct: number; // Pulled too low below center (%)
+  recoilBurstsCount: number;
+
+  // Stage 5: Micro-Correction & Angle Hold
+  microReactionMs: number; // Reaction time from wall peek (ms)
+  microAccuracyPct: number; // Wrist micro-adjust shot accuracy (%)
+  microHits: number;
+  microTotalShots: number;
+  microPeeksTotal: number;
+}
+
+export interface StageFeedbackItem {
+  stage: number;
+  name: string;
+  status: 'strong' | 'balanced' | 'improve';
+  strength: string;
+  improvement: string;
 }
 
 export interface SensAiResult {
@@ -67,14 +87,15 @@ export interface SensAiResult {
   sensAt800: string;
   sensAt1600: string;
   cm360: string;
-  confidenceScore: number; // ระดับความแม่นยำ % (เช่น 92-98%)
+  confidenceScore: number;
   headline: string;
   strengths: string[];
   weaknesses: string[];
   tips: string[];
+  stageFeedback: StageFeedbackItem[];
 }
 
-const SENS_TIMEOUT_MS = 20_000;
+const SENS_TIMEOUT_MS = 22_000;
 
 export function calcEdpi(dpi: number, sens: number): number {
   return Math.round(dpi * sens * 100) / 100;
@@ -87,7 +108,7 @@ export function calcCm360(dpi: number, sens: number): number {
 
 /**
  * คำนวณค่า Sens, eDPI และทางเลือกสำหรับ 800 / 1600 DPI
- * อิงตามสถิติจริงจากทั้ง 3 ด่าน (Flick, Tracking, Switch) + ระดับเวลาที่เลือก
+ * อิงตามสถิติจริงครบทั้ง 5 ด่าน (Flick, Tracking, Switch, Recoil, Micro-Correction)
  */
 export function calculateRecommendedSens(stats: SensTestStats): {
   recommendedSens: string;
@@ -100,33 +121,53 @@ export function calculateRecommendedSens(stats: SensTestStats): {
   const currentEdpi = calcEdpi(stats.dpi, stats.currentSens);
   let targetEdpi = currentEdpi > 0 ? currentEdpi : 280;
 
-  // 1. ชดเชยค่า Overshoot vs Undershoot จากด่าน 1
+  // 1. ด่าน 1: ชดเชยค่า Overshoot vs Undershoot
   const netShootDiff = stats.overshootPct - stats.undershootPct;
   if (netShootDiff > 12) {
-    // ลากเลยเป้าบ่อย (Overshoot) -> Sens ไวเกินการหยุดยิง -> ปรับลดลง 5% ถึง 18%
-    const reduction = Math.min(0.18, (netShootDiff / 100) * 0.28);
+    const reduction = Math.min(0.16, (netShootDiff / 100) * 0.25);
     targetEdpi *= 1 - reduction;
   } else if (netShootDiff < -12) {
-    // ลากไม่ถึงเป้าบ่อย (Undershoot) -> Sens หน่วงไป -> ปรับเพิ่มขึ้น 5% ถึง 18%
-    const increase = Math.min(0.18, (Math.abs(netShootDiff) / 100) * 0.28);
+    const increase = Math.min(0.16, (Math.abs(netShootDiff) / 100) * 0.25);
     targetEdpi *= 1 + increase;
   }
 
-  // 2. ปรับตามความนิ่งของมือและการเลี้ยงเป้า (Tracking & Stability) จากด่าน 2
-  if (stats.stabilityScore < 60 && targetEdpi > 240) {
-    targetEdpi *= 0.93; // มือสั่นหรือเป้ากระตุก ลด Sens เพื่อความเสถียร
-  } else if (stats.stabilityScore >= 85 && stats.trackingPct >= 75) {
-    if (stats.undershootPct > 35) targetEdpi *= 1.05; // ควบคุมได้นิ่งมาก เพิ่มความคล่องตัวได้
+  // 2. ด่าน 2: ปรับตามความนิ่งของมือและการเลี้ยงเป้า (Tracking & Stability)
+  if (stats.stabilityScore < 60 && targetEdpi > 235) {
+    targetEdpi *= 0.94;
+  } else if (stats.stabilityScore >= 85 && stats.trackingPct >= 75 && stats.undershootPct > 35) {
+    targetEdpi *= 1.04;
   }
 
-  // 3. ปรับตาม Sweep Speed จากด่าน 3
+  // 3. ด่าน 3: ปรับตาม Sweep Speed & Switch Accuracy
   if (stats.sweepSpeedPxPerSec < 750 && targetEdpi < 260) {
-    targetEdpi *= 1.06;
+    targetEdpi *= 1.05;
   } else if (stats.sweepSpeedPxPerSec > 1600 && stats.switchAccuracyPct < 60) {
-    targetEdpi *= 0.94; // กวาดไวเกินไปจนสะบัดหลุด ลด Sens เพื่อเพิ่มความแม่นยำ
+    targetEdpi *= 0.94;
   }
 
-  // 4. บีบให้อยู่ในกรอบมาตรฐานการแข่งขัน Valorant Pro (180 - 320 eDPI)
+  // 4. ด่าน 4: ปรับตามการคุมแรงดีดแนวตั้ง (Recoil Control)
+  const recoilImbalance = stats.recoilUnderPullPct - stats.recoilOverPullPct;
+  if (stats.recoilStabilityPct < 72) {
+    if (recoilImbalance > 18) {
+      // ดึงเมาส์ลงไม่สุด (Under-pull) -> เพิ่ม Sens เล็กน้อยให้กดแรงดีดถึงเป้าไวขึ้น
+      targetEdpi *= 1 + Math.min(0.07, (recoilImbalance / 100) * 0.1);
+    } else if (recoilImbalance < -18) {
+      // ดึงเมาส์ลึกเกินไป (Over-pull) -> ลด Sens เล็กน้อยให้คุมระยะกดแนวดิ่งแม่นขึ้น
+      targetEdpi *= 1 - Math.min(0.07, (Math.abs(recoilImbalance) / 100) * 0.1);
+    }
+  }
+
+  // 5. ด่าน 5: ปรับตามความแม่นยำการขยับข้อมือระยะสั้น (Micro-Correction & Angle Hold)
+  if (stats.microTotalShots >= 3) {
+    if (stats.microAccuracyPct < 58 && targetEdpi > 225) {
+      // ยิงหลุดเป้าหัวระยะสั้นบ่อย -> ลด Sens เพื่อให้นิ้วและข้อมือหยุดตรงหัวคมขึ้น
+      targetEdpi *= 0.94;
+    } else if (stats.microAccuracyPct >= 80 && stats.microReactionMs > 360 && targetEdpi < 250) {
+      targetEdpi *= 1.03;
+    }
+  }
+
+  // 6. กรอบมาตรฐานการแข่งขัน Valorant Pro (180 - 320 eDPI)
   targetEdpi = Math.max(180, Math.min(320, Math.round(targetEdpi)));
 
   const safeDpi = stats.dpi > 0 ? stats.dpi : 800;
@@ -135,15 +176,16 @@ export function calculateRecommendedSens(stats: SensTestStats): {
   const sensAt1600Num = Math.round((targetEdpi / 1600) * 1000) / 1000;
   const cm360Str = String(calcCm360(safeDpi, recommendedSensNum));
 
-  // 5. คำนวณ Confidence Score (ระดับความแม่นยำตามระยะเวลาการเทสและปริมาณข้อมูล)
-  let baseConfidence = 90; // Standard mode default
-  if (stats.testMode === 'pro') baseConfidence = 96;
-  else if (stats.testMode === 'quick') baseConfidence = 84;
+  // 7. คำนวณ Confidence Score ตามข้อมูลครบทั้ง 5 ด่าน
+  let baseConfidence = 91;
+  if (stats.testMode === 'pro') baseConfidence = 97;
+  else if (stats.testMode === 'quick') baseConfidence = 85;
 
-  const totalShots = stats.flickTotalShots + stats.switchTotalShots;
-  if (totalShots >= 35) baseConfidence += 2;
-  if (stats.stabilityScore >= 75) baseConfidence += 1;
-  const confidenceScore = Math.min(99, Math.max(78, baseConfidence));
+  const totalShots = stats.flickTotalShots + stats.switchTotalShots + stats.microTotalShots;
+  if (totalShots >= 40) baseConfidence += 1;
+  if (stats.recoilBurstsCount >= 4) baseConfidence += 1;
+  if (stats.stabilityScore >= 75 && stats.recoilStabilityPct >= 70) baseConfidence += 1;
+  const confidenceScore = Math.min(99, Math.max(80, baseConfidence));
 
   return {
     recommendedSens: recommendedSensNum.toFixed(3),
@@ -153,6 +195,102 @@ export function calculateRecommendedSens(stats: SensTestStats): {
     cm360: cm360Str,
     confidenceScore,
   };
+}
+
+function buildStageFeedbackFallback(stats: SensTestStats): StageFeedbackItem[] {
+  const s1Status: StageFeedbackItem['status'] =
+    stats.flickAccuracyPct >= 75 && Math.abs(stats.overshootPct - stats.undershootPct) <= 20
+      ? 'strong'
+      : stats.flickAccuracyPct < 55
+      ? 'improve'
+      : 'balanced';
+
+  const s2Status: StageFeedbackItem['status'] =
+    stats.trackingPct >= 70 && stats.stabilityScore >= 75
+      ? 'strong'
+      : stats.trackingPct < 50 || stats.stabilityScore < 60
+      ? 'improve'
+      : 'balanced';
+
+  const s3Status: StageFeedbackItem['status'] =
+    stats.switchAccuracyPct >= 75 && stats.sweepSpeedPxPerSec >= 950
+      ? 'strong'
+      : stats.switchAccuracyPct < 55
+      ? 'improve'
+      : 'balanced';
+
+  const s4Status: StageFeedbackItem['status'] =
+    stats.recoilStabilityPct >= 72
+      ? 'strong'
+      : stats.recoilStabilityPct < 52
+      ? 'improve'
+      : 'balanced';
+
+  const s5Status: StageFeedbackItem['status'] =
+    stats.microAccuracyPct >= 72 && stats.microReactionMs <= 310
+      ? 'strong'
+      : stats.microAccuracyPct < 55 || stats.microReactionMs > 420
+      ? 'improve'
+      : 'balanced';
+
+  return [
+    {
+      stage: 1,
+      name: 'ด่าน 1 · Flick & Micro-Adjust',
+      status: s1Status,
+      strength: `แม่นยำการสะบัด ${stats.flickAccuracyPct}% และแก้เป้าเฉลี่ย ${stats.avgMicroAdjustMs}ms`,
+      improvement:
+        stats.overshootPct > stats.undershootPct + 12
+          ? `มีอาการลากเลยเป้า (${stats.overshootPct}%) ควรลดจังหวะเบรกหรือใช้ Sens ที่แนะนำ`
+          : stats.undershootPct > stats.overshootPct + 12
+          ? `มีอาการลากไม่ถึงเป้า (${stats.undershootPct}%) ต้องขยับแขนส่งแรงให้สุดระยะมากขึ้น`
+          : 'สมดุล Overshoot/Undershoot ดีแล้ว เน้นฝึกเบรกข้อมือให้คมขึ้นในระยะไกล',
+    },
+    {
+      stage: 2,
+      name: 'ด่าน 2 · Smooth Tracking',
+      status: s2Status,
+      strength: `เกาะเป้าเคลื่อนที่ได้ ${stats.trackingPct}% ด้วยความนิ่งของมือ ${stats.stabilityScore}%`,
+      improvement:
+        stats.stabilityScore < 68
+          ? 'ปลายเมาส์ยังสั่นเล็กน้อยเวลาตามเป้า ควรผ่อนแรงบีบเมาส์และใช้แขนนำข้อมือ'
+          : 'รักษาระดับความเร็วการตามเป้าให้เนียนต่อเนื่องเวลามีศัตรู Strafe สลับซ้าย-ขวา',
+    },
+    {
+      stage: 3,
+      name: 'ด่าน 3 · Multi-Target Switch',
+      status: s3Status,
+      strength: `ความเร็วกวาดเมาส์ ${stats.sweepSpeedPxPerSec} px/s เข้าเป้า ${stats.switchAccuracyPct}%`,
+      improvement:
+        stats.switchAccuracyPct < 65
+          ? 'ลดสปีดช่วงเข้าเป้า 10% สุดท้ายเพื่อล็อกเป้าให้ชัวร์ก่อนคลิกยิง'
+          : 'เร่งจังหวะกวาดข้ามมุมกว้างเมื่อเจอศัตรูโผล่พร้อมกันมากกว่า 1 ตัว',
+    },
+    {
+      stage: 4,
+      name: 'ด่าน 4 · Recoil Control & Burst',
+      status: s4Status,
+      strength: `คุมแนวตั้งนิ่ง ${stats.recoilStabilityPct}% (ทำ Burst & Reset ${stats.recoilBurstsCount} รอบ)`,
+      improvement:
+        stats.recoilUnderPullPct > stats.recoilOverPullPct + 12
+          ? `ดึงเมาส์ลงไม่สุด ${stats.recoilUnderPullPct}% (กระสุนเหินสูง) ให้เริ่มกดเมาส์ลงตั้งแต่นัดที่ 2–3 ทันที`
+          : stats.recoilOverPullPct > stats.recoilUnderPullPct + 12
+          ? `ดึงเมาส์ลึกเกิน ${stats.recoilOverPullPct}% ให้ผ่อนความเร็วกดลงหลังนัดที่ 5 และปล่อยคลิกรีเซ็ตไวขึ้น`
+          : 'จังหวะกดแรงดีดและปล่อยคลิกรีเซ็ตสมดุลดี ฝึกยิง Burst 3-4 นัดให้คงเส้นคงวา',
+    },
+    {
+      stage: 5,
+      name: 'ด่าน 5 · Micro-Correction & Angle Hold',
+      status: s5Status,
+      strength: `เวลาตอบสนองดักมุม ${stats.microReactionMs}ms · แม่นยำข้อมือระยะสั้น ${stats.microAccuracyPct}%`,
+      improvement:
+        stats.microReactionMs > 340
+          ? 'ควรวางเป้าห่างจากขอบกำแพงเพิ่มอีกเล็กน้อย (Pixel Gap) เพื่อให้คลิกทันโดยไม่ต้องสะบัด'
+          : stats.microAccuracyPct < 65
+          ? 'คุมระยะขยับข้อมือตอน Jiggle/Wide Swing ไม่ให้กระชากเกินหัวศัตรู'
+          : 'อ่านระยะ Jiggle Peek กับ Wide Swing ได้คม รักษาความสม่ำเสมอเวลา Pre-aim',
+    },
+  ];
 }
 
 /**
@@ -165,52 +303,68 @@ export function generateAlgorithmicAnalysis(stats: SensTestStats): SensAiResult 
   const tips: string[] = [];
 
   if (stats.flickAccuracyPct >= 70) {
-    strengths.push(`Flick เข้าเป้าแม่นยำ ${stats.flickAccuracyPct}% สแนปเป้าหมายได้เฉียบคม`);
+    strengths.push(`ด่าน Flick แม่นยำ ${stats.flickAccuracyPct}% สแนปเป้าหมายได้เฉียบคม`);
   }
-  if (stats.trackingPct >= 65) {
-    strengths.push(`เกาะเป้า Tracking ได้เสถียร ${stats.trackingPct}% ควบคุมการเคลื่อนไหวได้ดี`);
-  }
-  if (stats.stabilityScore >= 75) {
-    strengths.push(`ความนิ่งของมือดีเยี่ยม (Stability ${stats.stabilityScore}%) กล้ามเนื้อไม่สั่นกระตุก`);
+  if (stats.trackingPct >= 65 && stats.stabilityScore >= 72) {
+    strengths.push(`เกาะเป้า Tracking ${stats.trackingPct}% และมือมีความนิ่ง ${stats.stabilityScore}%`);
   }
   if (stats.sweepSpeedPxPerSec >= 1050) {
-    strengths.push(`ความเร็วในการกวาดเมาส์สูง (${stats.sweepSpeedPxPerSec} px/s) สลับมุมยิงได้ฉับไว`);
+    strengths.push(`กวาดสลับเป้าเร็ว (${stats.sweepSpeedPxPerSec} px/s) รับมือการเทรดหลายมุมได้ดี`);
+  }
+  if (stats.recoilStabilityPct >= 70) {
+    strengths.push(`คุมแรงดีดแนวตั้งได้นิ่ง ${stats.recoilStabilityPct}% รักษาแนวกระสุนระดับหัว/อกได้ดี`);
+  }
+  if (stats.microAccuracyPct >= 70 || stats.microReactionMs <= 290) {
+    strengths.push(`ดักมุมและขยับข้อมือระยะสั้นไว (${stats.microReactionMs}ms · แม่น ${stats.microAccuracyPct}%)`);
   }
   if (strengths.length === 0) {
-    strengths.push('ควบคุมจังหวะการเล็งพื้นฐานได้สม่ำเสมอ พร้อมปรับ Muscle Memory เข้าหา Sens ใหม่');
+    strengths.push('คุมจังหวะการเล็งพื้นฐานครบทั้ง 5 ด้านได้สม่ำเสมอ พร้อมปรับเข้าหาค่า Sens ที่แนะนำ');
   }
 
-  if (stats.overshootPct >= 50) {
-    weaknesses.push(`มีอาการลากเลยเป้า (Overshoot ${stats.overshootPct}%) บ่งบอกว่า Sens เดิมสูงเกินแรงเบรก`);
+  if (stats.overshootPct >= 52) {
+    weaknesses.push(`ลากเลยเป้า (Overshoot ${stats.overshootPct}%) บ่งบอกว่า Sens เดิมสูงเกินแรงเบรก`);
   }
-  if (stats.undershootPct >= 50) {
+  if (stats.undershootPct >= 52) {
     weaknesses.push(`ลากไม่ถึงเป้า (Undershoot ${stats.undershootPct}%) ต้องออกแรงแก้เมาส์ซ้ำสองจังหวะ`);
   }
-  if (stats.avgMicroAdjustMs > 175) {
-    weaknesses.push(`เวลาแก้เป้า Micro-adjust ช้า (${stats.avgMicroAdjustMs}ms) อาจเสียเปรียบในการดวล First-shot`);
+  if (stats.recoilStabilityPct < 62) {
+    const issue =
+      stats.recoilUnderPullPct >= stats.recoilOverPullPct
+        ? `ดึงไม่สุด ${stats.recoilUnderPullPct}%`
+        : `ดึงลึกเกิน ${stats.recoilOverPullPct}%`;
+    weaknesses.push(`คุมแรงดีดแนวตั้งหลุดโซน (${stats.recoilStabilityPct}% · ${issue})`);
+  }
+  if (stats.microAccuracyPct < 62 || stats.microReactionMs > 380) {
+    weaknesses.push(
+      `จังหวะดักมุมระยะสั้นยังช้าหรือหลุดเป้า (Reaction ${stats.microReactionMs}ms · แม่น ${stats.microAccuracyPct}%)`
+    );
   }
   if (stats.stabilityScore < 65) {
-    weaknesses.push(`ความนิ่งของมือแกว่ง (${stats.stabilityScore}%) มีการกระตุกเล็กน้อยระหว่างตามเป้า`);
+    weaknesses.push(`ความนิ่งของมือแกว่ง (${stats.stabilityScore}%) มีอาการสั่นเล็กน้อยขณะตามเป้า`);
   }
   if (weaknesses.length === 0) {
-    weaknesses.push('การกวาดเมาส์มุมกว้างยังมีพื้นที่ให้เพิ่มสปีดและความแม่นยำได้อีกระดับ');
+    weaknesses.push('เพิ่มความสม่ำเสมอในการรีเซ็ตแรงดีด Burst และฝึก Wide Swing จากมุมกำแพงให้แม่นยิ่งขึ้น');
   }
 
   tips.push(
-    `ปรับมาใช้ Sens แนะนำ ${calc.recommendedSens} (eDPI ${calc.recommendedEdpi}) เพื่อสมดุลการหยุดเป้าและสะบัดยิง`
+    `ปรับใช้ Sens แนะนำ ${calc.recommendedSens} (eDPI ${calc.recommendedEdpi}) เพื่อให้สมดุลทั้ง Flick, Tracking, คุมแรงดีด และดักมุม`
   );
   tips.push(
-    `แนะนำให้เลือกใช้ 1600 DPI (Sens ${calc.sensAt1600}) เพื่อลด Sensor Input Latency ของเมาส์ให้ลื่นไหลสูงสุด`
+    `หากใช้ 1600 DPI ตั้ง Sens ${calc.sensAt1600} (หรือ 800 DPI ตั้ง ${calc.sensAt800}) เพื่อลด Sensor Input Latency`
   );
-  tips.push('วอร์มมือใน The Range โหมด 50 เป้าหมาย เน้นความแม่นยำ 100% โดยไม่เร่งสะบัด 10 นาทีก่อนลงแรงก์');
-  tips.push('เล่น Deathmatch 2-3 แมตช์ต่อวัน เพื่อให้กล้ามเนื้อจดจำระยะลากของ Sens ใหม่ภายใน 3 วัน');
+  tips.push(
+    'ฝึกใน The Range: ยิง Burst 3–4 นัดกดแนวตั้งใส่กำแพงระยะ 20m แล้วสลับเช็กการวางเป้า Pre-aim ขอบมุม'
+  );
+  tips.push(
+    'ลง Deathmatch เน้นถือมุมขอบกำแพง (Angle Hold) และขยับข้อมือยิงหัวระยะสั้น 2–3 แมตช์เพื่อล็อก Muscle Memory'
+  );
 
   const headline =
     stats.overshootPct > stats.undershootPct + 15
-      ? `ลด Sens ลงเป็น ${calc.recommendedSens} เพื่อแก้ปัญหาลากเลยเป้า (Overshoot) และเพิ่มพลังหยุดยิง`
+      ? `ลด Sens เป็น ${calc.recommendedSens} เพื่อลด Overshoot และคมขึ้นทั้งการดักมุมระยะสั้นกับคุมแรงดีด`
       : stats.undershootPct > stats.overshootPct + 15
-      ? `เพิ่ม Sens เล็กน้อยเป็น ${calc.recommendedSens} เพื่อให้เข้าเป้าทันท่วงทีและลดอาการเกร็งมือ`
-      : `ค่า Sens ${calc.recommendedSens} (eDPI ${calc.recommendedEdpi}) มีสมดุลที่ลงตัวที่สุดกับสไตล์การเล็งของคุณ`;
+      ? `ปรับ Sens เป็น ${calc.recommendedSens} เพื่อช่วยให้ดึงแนวตั้งคุม Recoil ถึงจุดและเข้าเป้าได้ทันจังหวะ`
+      : `ค่า Sens ${calc.recommendedSens} (eDPI ${calc.recommendedEdpi}) สมดุลครบทั้ง 5 ทักษะหลักของ Valorant`;
 
   return {
     ...calc,
@@ -218,6 +372,7 @@ export function generateAlgorithmicAnalysis(stats: SensTestStats): SensAiResult 
     strengths,
     weaknesses,
     tips,
+    stageFeedback: buildStageFeedbackFallback(stats),
   };
 }
 
@@ -227,25 +382,34 @@ function buildPrompt(input: SensTestStats): string {
   const modeMeta = TEST_MODES[input.testMode];
 
   return [
-    `คุณคือโค้ช Aim ประจำทีม Valorant VCT วิเคราะห์สถิติจริง 3 ด่านของนักกีฬา:`,
+    `คุณคือโค้ช Aim ประจำทีม Valorant VCT วิเคราะห์สถิติจริงครบ 5 ด่านของนักกีฬา:`,
     `- ข้อมูลปัจจุบัน: DPI ${input.dpi}, Sens ${input.currentSens} (eDPI ${edpi})`,
     `- ระดับเวลาทดสอบ: โหมด ${modeMeta.label} (รวม ${modeMeta.totalDurationSec} วินาที)`,
     `- ด่าน 1 (Flick & Micro-Adjust): แม่นยำ ${input.flickAccuracyPct}%, Overshoot ${input.overshootPct}%, Undershoot ${input.undershootPct}%, เวลาแก้เป้า ${input.avgMicroAdjustMs}ms (${input.flickHits}/${input.flickTotalShots} เป้า)`,
-    `- ด่าน 2 (Smooth Tracking): เกาะเป้า Time on Target ${input.trackingPct}%, ความนิ่งของมือ Stability ${input.stabilityScore}%`,
-    `- ด่าน 3 (Multi-Target Switch): ความเร็วกวาด Sweep Speed ${input.sweepSpeedPxPerSec} px/s, แม่นยำ ${input.switchAccuracyPct}% (${input.switchTargetsHit} เป้า)`,
-    `- ผลคำนวณเบื้องต้น: Sens แนะนำ ${calc.recommendedSens} (eDPI ${calc.recommendedEdpi}), ตัวเลือก 800 DPI คือ ${calc.sensAt800}, ตัวเลือก 1600 DPI คือ ${calc.sensAt1600}, cm/360 ${calc.cm360} cm, Confidence Score ${calc.confidenceScore}%`,
+    `- ด่าน 2 (Smooth Tracking): เกาะเป้า ${input.trackingPct}%, ความนิ่ง Stability ${input.stabilityScore}%`,
+    `- ด่าน 3 (Multi-Target Switch): Sweep Speed ${input.sweepSpeedPxPerSec} px/s, แม่นยำ ${input.switchAccuracyPct}% (${input.switchTargetsHit} เป้า)`,
+    `- ด่าน 4 (Recoil Control & Burst): ความนิ่งแนวตั้ง ${input.recoilStabilityPct}%, ดึงไม่สุด (Under-pull) ${input.recoilUnderPullPct}%, ดึงลึกเกิน (Over-pull) ${input.recoilOverPullPct}% (${input.recoilBurstsCount} bursts)`,
+    `- ด่าน 5 (Micro-Correction & Angle Hold): Reaction Time ${input.microReactionMs}ms, แม่นยำข้อมือระยะสั้น ${input.microAccuracyPct}% (${input.microHits}/${input.microPeeksTotal} peeks)`,
+    `- ผลคำนวณสมดุล 5 ด่าน: Sens แนะนำ ${calc.recommendedSens} (eDPI ${calc.recommendedEdpi}), 800 DPI = ${calc.sensAt800}, 1600 DPI = ${calc.sensAt1600}, cm/360 = ${calc.cm360} cm, Confidence Score ${calc.confidenceScore}%`,
     `จงตอบกลับด้วย JSON ภาษาไทยเท่านั้น ตามโครงสร้างนี้:`,
     `{`,
-    `  "headline": "สรุปผลลัพธ์และคำแนะนำภาพรวมใน 1 ประโยคชัดเจน",`,
+    `  "headline": "สรุปผลและค่า Sens แนะนำที่สมดุลทั้ง Flick/Tracking/Recoil/Micro-Correction ใน 1 ประโยค",`,
     `  "confidenceScore": ${calc.confidenceScore},`,
     `  "recommendedSens": "${calc.recommendedSens}",`,
     `  "recommendedEdpi": "${calc.recommendedEdpi}",`,
     `  "sensAt800": "${calc.sensAt800}",`,
     `  "sensAt1600": "${calc.sensAt1600}",`,
     `  "cm360": "${calc.cm360}",`,
-    `  "strengths": ["จุดเด่นข้อที่ 1 ที่ตรวจพบจาก 3 ด่าน", "จุดเด่นข้อที่ 2"],`,
-    `  "weaknesses": ["จุดด้อยที่ต้องปรับแก้", "จุดที่ทำให้เสียเปรียบในการดวล"],`,
-    `  "tips": ["คำแนะนำฝึกซ้อมเพื่อปรับตัวเข้าหา Sens ใหม่", "ข้อแนะนำการเลือก DPI", "ทริคการจับเมาส์หรือฝึกใน The Range"]`,
+    `  "strengths": ["จุดเด่นภาพรวม 1", "จุดเด่นภาพรวม 2", "จุดเด่นภาพรวม 3"],`,
+    `  "weaknesses": ["จุดที่ต้องปรับ 1", "จุดที่ต้องปรับ 2"],`,
+    `  "tips": ["แผนซ้อมเข้าหา Sens ใหม่", "การตั้งค่า DPI", "วิธีซ้อม Recoil & Angle Hold ใน The Range"],`,
+    `  "stageFeedback": [`,
+    `    { "stage": 1, "name": "ด่าน 1 · Flick & Micro-Adjust", "status": "strong|balanced|improve", "strength": "จุดเด่นด่าน 1", "improvement": "จุดที่ควรปรับด่าน 1" },`,
+    `    { "stage": 2, "name": "ด่าน 2 · Smooth Tracking", "status": "strong|balanced|improve", "strength": "จุดเด่นด่าน 2", "improvement": "จุดที่ควรปรับด่าน 2" },`,
+    `    { "stage": 3, "name": "ด่าน 3 · Multi-Target Switch", "status": "strong|balanced|improve", "strength": "จุดเด่นด่าน 3", "improvement": "จุดที่ควรปรับด่าน 3" },`,
+    `    { "stage": 4, "name": "ด่าน 4 · Recoil Control & Burst", "status": "strong|balanced|improve", "strength": "จุดเด่นด่าน 4", "improvement": "จุดที่ควรปรับด่าน 4" },`,
+    `    { "stage": 5, "name": "ด่าน 5 · Micro-Correction & Angle Hold", "status": "strong|balanced|improve", "strength": "จุดเด่นด่าน 5", "improvement": "จุดที่ควรปรับด่าน 5" }`,
+    `  ]`,
     `}`,
     `ตอบเฉพาะ JSON ล้วน ห้ามมีข้อความอื่นนอก JSON`,
   ].join('\n');
@@ -280,6 +444,32 @@ function parseSensResponse(rawText: string, fallback: SensAiResult): SensAiResul
       ? data.tips.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
       : fallback.tips;
 
+    const rawStageFeedback = Array.isArray(data.stageFeedback) ? data.stageFeedback : [];
+    const parsedStageFeedback: StageFeedbackItem[] = fallback.stageFeedback.map((fb, idx) => {
+      const candidate = rawStageFeedback.find(
+        (item): item is Record<string, unknown> =>
+          typeof item === 'object' &&
+          item !== null &&
+          Number((item as Record<string, unknown>).stage) === fb.stage
+      ) ??
+        (rawStageFeedback[idx] && typeof rawStageFeedback[idx] === 'object'
+          ? (rawStageFeedback[idx] as Record<string, unknown>)
+          : undefined);
+
+      if (!candidate) return fb;
+      const stRaw = typeof candidate.status === 'string' ? candidate.status : '';
+      const status: StageFeedbackItem['status'] =
+        stRaw === 'strong' || stRaw === 'balanced' || stRaw === 'improve' ? stRaw : fb.status;
+
+      return {
+        stage: fb.stage,
+        name: asString(candidate.name, fb.name),
+        status,
+        strength: asString(candidate.strength, fb.strength),
+        improvement: asString(candidate.improvement, fb.improvement),
+      };
+    });
+
     const conf =
       typeof data.confidenceScore === 'number' && Number.isFinite(data.confidenceScore)
         ? Math.min(99, Math.max(70, Math.round(data.confidenceScore)))
@@ -296,6 +486,7 @@ function parseSensResponse(rawText: string, fallback: SensAiResult): SensAiResul
       strengths: strengths.length > 0 ? strengths : fallback.strengths,
       weaknesses: weaknesses.length > 0 ? weaknesses : fallback.weaknesses,
       tips: tips.length > 0 ? tips : fallback.tips,
+      stageFeedback: parsedStageFeedback,
     };
   } catch {
     return fallback;
@@ -335,3 +526,4 @@ export async function requestSensAnalysis(input: SensTestStats): Promise<SensAiR
     clearTimeout(timeoutId);
   }
 }
+

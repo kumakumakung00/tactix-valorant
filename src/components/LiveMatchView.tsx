@@ -135,6 +135,7 @@ export function LiveMatchView({
   const [coachError, setCoachError] = useState<string | null>(null);
   const [activePivotId, setActivePivotId] = useState<MidRoundPivotId | null>(null);
   const [activeZoneId, setActiveZoneId] = useState<string | null>(null);
+  const [siteFilter, setSiteFilter] = useState<string>('all');
   const [copiedVoice, setCopiedVoice] = useState(false);
 
   // 30-second Buy Phase countdown simulator
@@ -380,6 +381,7 @@ export function LiveMatchView({
       });
 
       setCoachPlan(result);
+      setSiteFilter('all');
       setBuySecondsLeft(BUY_PHASE_DURATION_SEC);
       setTimerRunning(true);
     } catch (err) {
@@ -406,6 +408,120 @@ export function LiveMatchView({
   const allBehaviorTags = [...CORE_ENEMY_BEHAVIOR_TAGS, ...EXTRA_TAGS_BY_SIDE[matchState.side]];
   const ourPickedCount = matchState.ourTeam.filter(Boolean).length;
   const zones: MapZoneMarker[] = coachPlan?.zones ?? [];
+
+  const availableSiteFilters = useMemo(() => {
+    const order = activeMap.sites.includes('TDM')
+      ? ['LEFT', 'MID', 'RIGHT']
+      : [...activeMap.sites, 'Mid'];
+    const present = new Set(zones.map((z) => z.site));
+    return order.filter((s) => present.has(s));
+  }, [activeMap.sites, zones]);
+
+  const visibleZones = useMemo(() => {
+    if (siteFilter === 'all') return zones;
+    return zones.filter((z) => z.site === siteFilter);
+  }, [zones, siteFilter]);
+
+  // Compute screen-space label placement ('bottom' | 'top' | 'right' | 'left') so labels never collide at any map rotation
+  const badgePlacementById = useMemo(() => {
+    type Placement = 'bottom' | 'top' | 'right' | 'left';
+    const placements = new Map<string, Placement>();
+    if (visibleZones.length === 0) return placements;
+
+    const rad = (displayRotation * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+
+    const toScreen = (x: number, y: number) => {
+      const dx = x - 50;
+      const dy = y - 50;
+      return {
+        sx: 50 + dx * cos - dy * sin,
+        sy: 50 + dx * sin + dy * cos,
+      };
+    };
+
+    const items = visibleZones
+      .map((z) => ({ z, ...toScreen(z.x, z.y) }))
+      .sort((a, b) => a.sy - b.sy);
+
+    interface Box {
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+    }
+
+    const placedLabelBoxes: Box[] = [];
+    // Reserve icon dots first so labels also avoid covering another zone's icon dot
+    for (const item of items) {
+      placedLabelBoxes.push({
+        x1: item.sx - 3.5,
+        y1: item.sy - 3.5,
+        x2: item.sx + 3.5,
+        y2: item.sy + 3.5,
+      });
+    }
+
+    const boxOverlapArea = (a: Box, b: Box) => {
+      const ix = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1));
+      const iy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
+      return ix * iy;
+    };
+
+    const candidateBox = (sx: number, sy: number, p: Placement): Box => {
+      const halfW = 14.5;
+      const h = 7.2;
+      if (p === 'bottom') {
+        return { x1: sx - halfW, y1: sy + 3.2, x2: sx + halfW, y2: sy + 3.2 + h };
+      }
+      if (p === 'top') {
+        return { x1: sx - halfW, y1: sy - 3.2 - h, x2: sx + halfW, y2: sy - 3.2 };
+      }
+      if (p === 'right') {
+        return { x1: sx + 3.6, y1: sy - h / 2, x2: sx + 3.6 + halfW * 1.9, y2: sy + h / 2 };
+      }
+      return { x1: sx - 3.6 - halfW * 1.9, y1: sy - h / 2, x2: sx - 3.6, y2: sy + h / 2 };
+    };
+
+    const candidateOrder = (sx: number, sy: number): Placement[] => {
+      const preferTop = sy > 76;
+      const preferLeft = sx > 72;
+      const preferRight = sx < 28;
+      const base: Placement[] = preferTop
+        ? ['top', 'bottom', preferLeft ? 'left' : 'right', preferLeft ? 'right' : 'left']
+        : ['bottom', 'top', preferRight ? 'right' : 'left', preferRight ? 'left' : 'right'];
+      return base;
+    };
+
+    for (const item of items) {
+      const order = candidateOrder(item.sx, item.sy);
+      let bestP: Placement = order[0];
+      let bestPenalty = Number.POSITIVE_INFINITY;
+
+      for (const p of order) {
+        const box = candidateBox(item.sx, item.sy, p);
+        let penalty = 0;
+        for (const existing of placedLabelBoxes) {
+          penalty += boxOverlapArea(box, existing);
+        }
+        // Penalize going outside map viewport
+        if (box.x1 < 2 || box.x2 > 98 || box.y1 < 2 || box.y2 > 98) {
+          penalty += 80;
+        }
+        if (penalty < bestPenalty) {
+          bestPenalty = penalty;
+          bestP = p;
+        }
+        if (penalty === 0) break;
+      }
+
+      placements.set(item.z.id, bestP);
+      placedLabelBoxes.push(candidateBox(item.sx, item.sy, bestP));
+    }
+
+    return placements;
+  }, [visibleZones, displayRotation]);
 
   const timerColorClass =
     buySecondsLeft === 0
@@ -460,6 +576,7 @@ export function LiveMatchView({
                       onClick={() => {
                         setCoachPlan(null);
                         setActiveZoneId(null);
+                        setSiteFilter('all');
                         onChangeMatchState((prev) => ({ ...prev, mapId: m.id }));
                         setMapMenuOpen(false);
                       }}
@@ -521,6 +638,7 @@ export function LiveMatchView({
                 setCoachPlan(null);
                 setActivePivotId(null);
                 setActiveZoneId(null);
+                setSiteFilter('all');
                 onChangeMatchState((prev) => ({
                   ...prev,
                   side: 'attack',
@@ -543,6 +661,7 @@ export function LiveMatchView({
                 setCoachPlan(null);
                 setActivePivotId(null);
                 setActiveZoneId(null);
+                setSiteFilter('all');
                 onChangeMatchState((prev) => ({
                   ...prev,
                   side: 'defense',
@@ -1146,7 +1265,7 @@ export function LiveMatchView({
             {/* Map Stage */}
             <div
               ref={stageRef}
-              className="relative flex h-[280px] items-center justify-center overflow-hidden bg-[#0B0E14] sm:h-[320px]"
+              className="relative flex h-[300px] items-center justify-center overflow-hidden bg-[#0B0E14] sm:h-[360px] xl:h-[390px]"
             >
               {activeMap.splash && (
                 <img
@@ -1308,7 +1427,7 @@ export function LiveMatchView({
                         ))}
 
                     {/* Danger Zones (Red) and Target Zones (Green) */}
-                    {zones.map((z) => {
+                    {visibleZones.map((z) => {
                       const isDanger = z.kind === 'danger';
                       const isSelected = activeZoneId === z.id;
                       const strokeColor = isDanger ? '#FF4655' : '#34D399';
@@ -1320,55 +1439,68 @@ export function LiveMatchView({
                             r={z.radius}
                             fill={isDanger ? 'url(#lm-danger-grad)' : 'url(#lm-target-grad)'}
                             stroke={strokeColor}
-                            strokeWidth={isSelected ? '0.9' : '0.55'}
-                            strokeDasharray={isDanger ? '2.2 1.2' : undefined}
-                            opacity={isSelected ? 1 : 0.9}
+                            strokeWidth={isSelected ? '0.9' : '0.5'}
+                            strokeDasharray={isDanger ? '2 1.1' : undefined}
+                            opacity={isSelected ? 1 : 0.88}
                           />
                           <circle
                             cx={z.x}
                             cy={z.y}
-                            r={z.radius * 0.45}
+                            r={z.radius * 0.44}
                             fill="none"
                             stroke={strokeColor}
-                            strokeWidth="0.35"
-                            opacity="0.7"
+                            strokeWidth="0.32"
+                            opacity="0.65"
                           />
                         </g>
                       );
                     })}
                   </svg>
 
-                  {/* Zone Badges Overlay */}
-                  {zones.map((z) => {
+                  {/* Non-overlapping Compact Zone Badges Overlay */}
+                  {visibleZones.map((z) => {
                     const isDanger = z.kind === 'danger';
                     const isSelected = activeZoneId === z.id;
+                    const placement = badgePlacementById.get(z.id) ?? 'bottom';
+                    const labelPositionClass =
+                      placement === 'top'
+                        ? 'bottom-full left-1/2 mb-1 -translate-x-1/2'
+                        : placement === 'right'
+                        ? 'left-full top-1/2 ml-1 -translate-y-1/2'
+                        : placement === 'left'
+                        ? 'right-full top-1/2 mr-1 -translate-y-1/2'
+                        : 'top-full left-1/2 mt-1 -translate-x-1/2';
+
                     return (
                       <button
                         key={`badge-${z.id}`}
                         type="button"
                         onClick={() => setActiveZoneId((prev) => (prev === z.id ? null : z.id))}
                         style={{ left: `${z.x}%`, top: `${z.y}%`, ...counterRotateHtml }}
-                        className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center focus:outline-none"
+                        title={`${z.label} — ${z.detail}`}
+                        className={`group absolute -translate-x-1/2 -translate-y-1/2 focus:outline-none ${
+                          isSelected ? 'z-30' : 'z-10 hover:z-30'
+                        }`}
                       >
                         <span
-                          className={`flex h-6 w-6 items-center justify-center rounded-full border-2 bg-[#0B0E14]/95 shadow-lg transition-transform ${
+                          className={`flex h-5 w-5 items-center justify-center rounded-full border-[1.5px] bg-[#0B0E14]/95 shadow-md transition-transform ${
                             isDanger
                               ? 'border-[#FF4655] text-[#FF4655]'
                               : 'border-[#34D399] text-[#34D399]'
-                          } ${isSelected ? 'scale-125 ring-2 ring-white' : ''}`}
+                          } ${isSelected ? 'scale-120 ring-2 ring-white' : 'group-hover:scale-110'}`}
                         >
                           {isDanger ? (
-                            <AlertTriangle className="h-3.5 w-3.5" />
+                            <AlertTriangle className="h-3 w-3" />
                           ) : (
-                            <Target className="h-3.5 w-3.5" />
+                            <Target className="h-3 w-3" />
                           )}
                         </span>
                         <span
-                          className={`mt-1 whitespace-nowrap border bg-[#0B0E14]/95 px-1.5 py-0.5 text-[10px] font-semibold leading-none shadow ${
+                          className={`pointer-events-none absolute ${labelPositionClass} max-w-[116px] truncate whitespace-nowrap border bg-[#0B0E14]/95 px-1.5 py-0.5 text-[9.5px] font-semibold leading-tight shadow ${
                             isDanger
-                              ? 'border-[#FF4655]/80 text-[#FECDD3]'
-                              : 'border-[#34D399]/80 text-[#A7F3D0]'
-                          }`}
+                              ? 'border-[#FF4655]/85 text-[#FECDD3]'
+                              : 'border-[#34D399]/85 text-[#A7F3D0]'
+                          } ${isSelected ? 'border-white text-white' : ''}`}
                         >
                           {z.label}
                         </span>
@@ -1424,25 +1556,105 @@ export function LiveMatchView({
               )}
             </div>
 
-            {/* Map Legend & Zone Selector Strip */}
+            {/* Map Legend & Multi-Site Zone Filter Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#263145] bg-[#0B0E14] px-4 py-2 text-[11px]">
-              <div className="flex flex-wrap items-center gap-4">
-                <span className="flex items-center gap-1.5 font-medium text-[#FECDD3]">
+              <div className="flex flex-wrap items-center gap-3.5">
+                <span className="flex items-center gap-1.5 font-medium text-[#FECDD3] whitespace-nowrap">
                   <span className="inline-block h-2.5 w-2.5 border border-[#FF4655] bg-[#FF4655]/35" />
-                  Danger Zone (สีแดง) · จุดศัตรูชอบดัก/ดัน
+                  Danger (แดง)
                 </span>
-                <span className="flex items-center gap-1.5 font-medium text-[#A7F3D0]">
+                <span className="flex items-center gap-1.5 font-medium text-[#A7F3D0] whitespace-nowrap">
                   <span className="inline-block h-2.5 w-2.5 border border-[#34D399] bg-[#34D399]/35" />
-                  Target Zone (สีเขียว) · ช่องโหว่ที่ควรเจาะเข้า
+                  Target (เขียว)
                 </span>
               </div>
 
-              {activeZoneId && (
-                <span className="text-[#CBD5E1]">
-                  {zones.find((z) => z.id === activeZoneId)?.detail}
-                </span>
+              {availableSiteFilters.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1" role="group" aria-label="กรองโซนตามไซท์">
+                  <button
+                    type="button"
+                    onClick={() => setSiteFilter('all')}
+                    className={`border px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                      siteFilter === 'all'
+                        ? 'border-[#22D3EE] bg-[#22D3EE]/18 text-[#ECFEFF]'
+                        : 'border-[#263145] bg-[#111620] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    ทุกไซท์ ({zones.length})
+                  </button>
+                  {availableSiteFilters.map((siteKey) => {
+                    const count = zones.filter((z) => z.site === siteKey).length;
+                    const displaySite =
+                      siteKey === 'LEFT'
+                        ? 'ซ้าย'
+                        : siteKey === 'MID'
+                        ? 'กลาง'
+                        : siteKey === 'RIGHT'
+                        ? 'ขวา'
+                        : siteKey === 'Mid'
+                        ? 'Mid'
+                        : `Site ${siteKey}`;
+                    const active = siteFilter === siteKey;
+                    return (
+                      <button
+                        key={siteKey}
+                        type="button"
+                        onClick={() => setSiteFilter(siteKey)}
+                        className={`border px-2 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                          active
+                            ? 'border-[#22D3EE] bg-[#22D3EE]/18 text-[#ECFEFF]'
+                            : 'border-[#263145] bg-[#111620] text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {displaySite} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
+
+            {/* Site-by-Site Zone Breakdown Cards */}
+            {visibleZones.length > 0 && (
+              <div className="grid grid-cols-1 gap-1.5 border-t border-[#263145]/80 bg-[#0F141D] px-4 py-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                {visibleZones.map((z) => {
+                  const isDanger = z.kind === 'danger';
+                  const isSelected = activeZoneId === z.id;
+                  return (
+                    <button
+                      key={`summary-${z.id}`}
+                      type="button"
+                      onClick={() => setActiveZoneId((prev) => (prev === z.id ? null : z.id))}
+                      className={`flex items-start gap-2 border px-2.5 py-1.5 text-left transition-colors ${
+                        isSelected
+                          ? isDanger
+                            ? 'border-[#FF4655] bg-[#FF4655]/18'
+                            : 'border-[#34D399] bg-[#34D399]/18'
+                          : 'border-[#263145] bg-[#111620] hover:border-[#475569]'
+                      }`}
+                    >
+                      <span
+                        className={`mt-1 inline-block h-2 w-2 shrink-0 ${
+                          isDanger ? 'bg-[#FF4655]' : 'bg-[#34D399]'
+                        }`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span
+                          className={`block truncate text-[11px] font-semibold ${
+                            isDanger ? 'text-[#FECDD3]' : 'text-[#A7F3D0]'
+                          }`}
+                        >
+                          {z.label}
+                        </span>
+                        <span className="mt-0.5 block line-clamp-1 text-[10px] text-[#94A3B8]">
+                          {z.detail}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* 5-Second Coach Readout + IGL Voice Callout + Enemy Counter Tips */}

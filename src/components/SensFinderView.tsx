@@ -18,6 +18,7 @@ import {
 import {
   SensAiResult,
   SensTestStats,
+  STAGE_COUNT,
   TEST_MODES,
   TestMode,
   calcCm360,
@@ -29,7 +30,7 @@ import {
 
 type Phase = 'setup' | 'test' | 'result';
 type FullscreenState = 'none' | 'active' | 'fallback';
-type TestStage = 'flick' | 'tracking' | 'switching';
+type TestStage = 'flick' | 'tracking' | 'switching' | 'recoil' | 'micro';
 
 interface FlickTarget {
   x: number;
@@ -48,6 +49,20 @@ interface SwitchTarget {
   y: number;
   radius: number;
   label: string;
+}
+
+interface MicroPeekTarget {
+  status: 'waiting' | 'peeking';
+  peekType: 'jiggle' | 'wide';
+  nextSpawnAt: number;
+  spawnTime: number;
+  expireAt: number;
+  startX: number;
+  endX: number;
+  currentX: number;
+  y: number;
+  radius: number;
+  hit: boolean;
 }
 
 interface Particle {
@@ -100,6 +115,18 @@ export function SensFinderView() {
   const [switchHits, setSwitchHits] = useState(0);
   const [switchTotalShots, setSwitchTotalShots] = useState(0);
 
+  // สถิติด่าน 4: Recoil Control & Burst
+  const [recoilStabilityPct, setRecoilStabilityPct] = useState(0);
+  const [recoilUnderPullPct, setRecoilUnderPullPct] = useState(0);
+  const [recoilOverPullPct, setRecoilOverPullPct] = useState(0);
+  const [recoilBurstsCount, setRecoilBurstsCount] = useState(0);
+
+  // สถิติด่าน 5: Micro-Correction & Angle Hold
+  const [microReactions, setMicroReactions] = useState<number[]>([]);
+  const [microHits, setMicroHits] = useState(0);
+  const [microTotalShots, setMicroTotalShots] = useState(0);
+  const [microPeeksTotal, setMicroPeeksTotal] = useState(0);
+
   // ผลการวิเคราะห์ AI
   const [aiResult, setAiResult] = useState<SensAiResult | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
@@ -130,6 +157,23 @@ export function SensFinderView() {
   const activeSwitchIndexRef = useRef(0);
   const lastSwitchTimeRef = useRef(0);
   const lastSwitchPosRef = useRef({ x: CANVAS_W / 2, y: CANVAS_H / 2 });
+
+  // Ref ด่าน 4: Recoil Control & Burst
+  const recoilIsFiringRef = useRef(false);
+  const recoilRiseRef = useRef(0);
+  const recoilSwayRef = useRef(0);
+  const recoilBurstDurRef = useRef(0);
+  const recoilLastBulletTimeRef = useRef(0);
+  const recoilFiringFramesRef = useRef(0);
+  const recoilOnTargetFramesRef = useRef(0);
+  const recoilUnderPullFramesRef = useRef(0);
+  const recoilOverPullFramesRef = useRef(0);
+  const recoilBurstsRef = useRef(0);
+
+  // Ref ด่าน 5: Micro-Correction & Angle Hold
+  const microTargetRef = useRef<MicroPeekTarget | null>(null);
+  const microHitsRef = useRef(0);
+  const microPeeksTotalRef = useRef(0);
 
   // เอฟเฟกต์ภาพ
   const particlesRef = useRef<Particle[]>([]);
@@ -163,6 +207,13 @@ export function SensFinderView() {
     const swTotal = Math.max(switchHits, switchTotalShots);
     const switchAccuracyPct = swTotal > 0 ? Math.round((switchHits / swTotal) * 100) : 0;
 
+    const mTotal = Math.max(microHits, microTotalShots);
+    const microAccuracyPct = mTotal > 0 ? Math.round((microHits / mTotal) * 100) : 0;
+    const microReactionMs =
+      microReactions.length > 0
+        ? Math.round(microReactions.reduce((a, b) => a + b, 0) / microReactions.length)
+        : 290;
+
     return {
       dpi,
       currentSens: sens,
@@ -180,6 +231,15 @@ export function SensFinderView() {
       switchAccuracyPct,
       switchTargetsHit: switchHits,
       switchTotalShots: swTotal,
+      recoilStabilityPct: Math.min(100, Math.max(0, recoilStabilityPct)),
+      recoilUnderPullPct,
+      recoilOverPullPct,
+      recoilBurstsCount,
+      microReactionMs,
+      microAccuracyPct,
+      microHits,
+      microTotalShots: mTotal,
+      microPeeksTotal,
     };
   }, [
     dpi,
@@ -196,6 +256,14 @@ export function SensFinderView() {
     sweepSpeeds,
     switchHits,
     switchTotalShots,
+    recoilStabilityPct,
+    recoilUnderPullPct,
+    recoilOverPullPct,
+    recoilBurstsCount,
+    microReactions,
+    microHits,
+    microTotalShots,
+    microPeeksTotal,
   ]);
 
   // สร้างเป้าด่าน 1 (Flick & Micro-Adjust) — เว้นขอบปลอดภัย (Safe Padding)
@@ -231,6 +299,30 @@ export function SensFinderView() {
     lastSwitchPosRef.current = { x: targets[startIdx].x, y: targets[startIdx].y };
   }, []);
 
+  // สร้าง/รอเป้าด่าน 5 (Micro-Correction & Angle Hold)
+  const scheduleNextMicroPeek = useCallback((now: number, quick = false) => {
+    const delay = quick ? 450 + Math.random() * 450 : 600 + Math.random() * 750;
+    const isWide = Math.random() < 0.48;
+    const wallEdgeX = 380;
+    const peekDist = isWide ? 72 + Math.random() * 68 : 22 + Math.random() * 24;
+    const endX = wallEdgeX + peekDist;
+    const y = 215 + (Math.random() - 0.5) * 34;
+
+    microTargetRef.current = {
+      status: 'waiting',
+      peekType: isWide ? 'wide' : 'jiggle',
+      nextSpawnAt: now + delay,
+      spawnTime: 0,
+      expireAt: 0,
+      startX: wallEdgeX - 8,
+      endX,
+      currentX: wallEdgeX - 8,
+      y,
+      radius: 12,
+      hit: false,
+    };
+  }, []);
+
   const addParticles = useCallback((x: number, y: number, color: string, count = 12) => {
     for (let i = 0; i < count; i += 1) {
       const angle = Math.random() * Math.PI * 2;
@@ -259,16 +351,36 @@ export function SensFinderView() {
     });
   }, []);
 
-  // สลับไปยังด่านถัดไปอัตโนมัติ
+  // สรุปค่าด่าน 4 จาก ref
+  const finalizeRecoilMetrics = useCallback(() => {
+    const totalF = recoilFiringFramesRef.current;
+    const onT = recoilOnTargetFramesRef.current;
+    const underF = recoilUnderPullFramesRef.current;
+    const overF = recoilOverPullFramesRef.current;
+    const offTotal = underF + overF;
+
+    const stabPct = totalF > 0 ? Math.round((onT / totalF) * 100) : 50;
+    const underPct = offTotal > 0 ? Math.round((underF / offTotal) * 100) : 50;
+    const overPct = offTotal > 0 ? 100 - underPct : 50;
+
+    setRecoilStabilityPct(stabPct);
+    setRecoilUnderPullPct(underPct);
+    setRecoilOverPullPct(overPct);
+    setRecoilBurstsCount(recoilBurstsRef.current);
+  }, []);
+
+  // สลับไปยังด่านถัดไปอัตโนมัติ (5 ด่านต่อเนื่อง)
   const transitionToStage = useCallback(
     (nextStage: TestStage) => {
+      const now = performance.now();
       stageRef.current = nextStage;
       setStage(nextStage);
-      stageStartTimeRef.current = performance.now();
+      stageStartTimeRef.current = now;
       setTimeLeft(currentModeMeta.stageDurationSec);
+      recoilIsFiringRef.current = false;
 
       if (nextStage === 'tracking') {
-        setBannerMessage('⚡ เริ่มด่าน 2: Smooth Tracking (เลี้ยงเป้าตามการเคลื่อนที่)');
+        setBannerMessage('⚡ ด่าน 2/5: Smooth Tracking (เลี้ยงเป้าตามการเคลื่อนที่)');
         trackFrameCountRef.current = 0;
         onTargetFramesRef.current = 0;
         stabilitySamplesRef.current = [];
@@ -286,19 +398,38 @@ export function SensFinderView() {
             : 75;
         setStabilityScore(stabAvg);
 
-        setBannerMessage('🎯 เริ่มด่าน 3: Multi-Target Switch (กวาดเมาส์สลับเป้าซ้าย-กลาง-ขวา)');
+        setBannerMessage('🎯 ด่าน 3/5: Multi-Target Switch (กวาดเมาส์สลับเป้าซ้าย-กลาง-ขวา)');
         initSwitchTargets();
+      } else if (nextStage === 'recoil') {
+        recoilIsFiringRef.current = false;
+        recoilRiseRef.current = 0;
+        recoilSwayRef.current = 0;
+        recoilBurstDurRef.current = 0;
+        recoilLastBulletTimeRef.current = 0;
+        recoilFiringFramesRef.current = 0;
+        recoilOnTargetFramesRef.current = 0;
+        recoilUnderPullFramesRef.current = 0;
+        recoilOverPullFramesRef.current = 0;
+        recoilBurstsRef.current = 0;
+        setBannerMessage('🔥 ด่าน 4/5: Recoil Control & Burst (คลิกค้างแล้วลากลงเลี้ยงเป้า · ปล่อยคลิกรีเซ็ต)');
+      } else if (nextStage === 'micro') {
+        finalizeRecoilMetrics();
+        microHitsRef.current = 0;
+        microPeeksTotalRef.current = 0;
+        scheduleNextMicroPeek(now, true);
+        setBannerMessage('🧱 ด่าน 5/5: Micro-Correction & Angle Hold (ดักขอบกำแพงยิงหัวทันที)');
       }
 
-      setTimeout(() => setBannerMessage(null), 2500);
+      setTimeout(() => setBannerMessage(null), 2800);
     },
-    [currentModeMeta.stageDurationSec, initSwitchTargets]
+    [currentModeMeta.stageDurationSec, initSwitchTargets, finalizeRecoilMetrics, scheduleNextMicroPeek]
   );
 
-  // จบการทดสอบ 3 ด่านทั้งหมด
+  // จบการทดสอบครบ 5 ด่านทั้งหมด
   const finishAllStages = useCallback(() => {
     setRunning(false);
     setBannerMessage(null);
+    recoilIsFiringRef.current = false;
 
     const fCount = trackFrameCountRef.current;
     if (fCount > 0) {
@@ -310,8 +441,9 @@ export function SensFinderView() {
         Math.round(stabSamples.reduce((a, b) => a + b, 0) / stabSamples.length)
       );
     }
+    finalizeRecoilMetrics();
+    setMicroPeeksTotal(microPeeksTotalRef.current);
 
-    // ออกจาก Fullscreen ก่อนแสดงหน้าสรุปผล
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -319,7 +451,7 @@ export function SensFinderView() {
     setWaitingForClickToStart(false);
 
     setPhase('result');
-  }, []);
+  }, [finalizeRecoilMetrics]);
 
   // เริ่มต้นการทดสอบ
   const startTest = useCallback(() => {
@@ -338,6 +470,28 @@ export function SensFinderView() {
     setSwitchHits(0);
     setSwitchTotalShots(0);
 
+    setRecoilStabilityPct(0);
+    setRecoilUnderPullPct(0);
+    setRecoilOverPullPct(0);
+    setRecoilBurstsCount(0);
+    recoilIsFiringRef.current = false;
+    recoilRiseRef.current = 0;
+    recoilSwayRef.current = 0;
+    recoilBurstDurRef.current = 0;
+    recoilFiringFramesRef.current = 0;
+    recoilOnTargetFramesRef.current = 0;
+    recoilUnderPullFramesRef.current = 0;
+    recoilOverPullFramesRef.current = 0;
+    recoilBurstsRef.current = 0;
+
+    setMicroReactions([]);
+    setMicroHits(0);
+    setMicroTotalShots(0);
+    setMicroPeeksTotal(0);
+    microTargetRef.current = null;
+    microHitsRef.current = 0;
+    microPeeksTotalRef.current = 0;
+
     setAiResult(null);
     setAiError(null);
     particlesRef.current = [];
@@ -349,7 +503,7 @@ export function SensFinderView() {
     setStage('flick');
     stageRef.current = 'flick';
     setTimeLeft(currentModeMeta.stageDurationSec);
-    stageStartTimeRef.current = 0; // จะเริ่มนับเมื่อผู้ใช้คลิกเป้าแรก
+    stageStartTimeRef.current = 0;
 
     // วางเป้าแรกตรงกลางสำหรับ Click-to-Start
     flickTargetRef.current = {
@@ -364,17 +518,15 @@ export function SensFinderView() {
     };
 
     setWaitingForClickToStart(true);
-    setRunning(false); // ยังไม่เริ่ม loop
+    setRunning(false);
     setPhase('test');
     setBannerMessage(null);
 
-    // เข้า Fullscreen
     const el = gameAreaRef.current;
     if (el) {
       el.requestFullscreen().then(() => {
         setFullscreenState('active');
       }).catch(() => {
-        // เบราว์เซอร์บล็อก Fullscreen → ใช้ CSS fallback
         setFullscreenState('fallback');
       });
     } else {
@@ -385,6 +537,7 @@ export function SensFinderView() {
   // ยกเลิกและออกจาก Fullscreen
   const handleCancelTest = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
+    recoilIsFiringRef.current = false;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -512,7 +665,7 @@ export function SensFinderView() {
       const elapsed = now - stageStartTimeRef.current;
       const currentStage = stageRef.current;
 
-      // ตรวจสอบการเปลี่ยนด่านตามเวลาโหมดที่เลือก
+      // ตรวจสอบการเปลี่ยนด่านตามเวลาโหมดที่เลือก (5 ด่านต่อเนื่อง)
       if (elapsed >= stageDurationMs) {
         if (currentStage === 'flick') {
           transitionToStage('tracking');
@@ -525,6 +678,16 @@ export function SensFinderView() {
           return;
         }
         if (currentStage === 'switching') {
+          transitionToStage('recoil');
+          rafRef.current = requestAnimationFrame(tick);
+          return;
+        }
+        if (currentStage === 'recoil') {
+          transitionToStage('micro');
+          rafRef.current = requestAnimationFrame(tick);
+          return;
+        }
+        if (currentStage === 'micro') {
           finishAllStages();
           return;
         }
@@ -690,6 +853,267 @@ export function SensFinderView() {
         }
       }
 
+      // ด่าน 4: Recoil Control & Burst (คุมแรงดีดแนวตั้ง)
+      if (currentStage === 'recoil') {
+        const targetX = CANVAS_W / 2;
+        const targetY = 195;
+        const coreR = 20;
+        const outerR = 38;
+        const firing = recoilIsFiringRef.current;
+
+        if (firing) {
+          recoilBurstDurRef.current += dt;
+          const bDur = recoilBurstDurRef.current;
+          // แรงดีดพุ่งขึ้นด้านบนต่อเนื่อง (สูงสุด ~180px) + ส่ายซ้ายขวาเบาๆ หลัง 0.5s
+          const climbSpeed = bDur < 0.16 ? 70 : bDur < 1.0 ? 115 : 85;
+          recoilRiseRef.current = Math.min(182, recoilRiseRef.current + climbSpeed * dt);
+          recoilSwayRef.current =
+            bDur > 0.45 ? Math.sin((bDur - 0.45) * 4.8) * 7 : 0;
+        } else {
+          recoilRiseRef.current = Math.max(0, recoilRiseRef.current - 440 * dt);
+          recoilSwayRef.current *= Math.max(0, 1 - 12 * dt);
+        }
+
+        const aimX = cross.x + recoilSwayRef.current;
+        const aimY = cross.y - recoilRiseRef.current;
+        const dy = aimY - targetY;
+        const dx = aimX - targetX;
+        const dist = Math.hypot(dx, dy);
+        const isOnCenter = Math.abs(dy) <= coreR + 2 && Math.abs(dx) <= 28;
+        const burstOverheated = recoilRiseRef.current >= 152;
+
+        if (firing) {
+          recoilFiringFramesRef.current += 1;
+          if (isOnCenter) {
+            recoilOnTargetFramesRef.current += 1;
+          } else if (dy < -(coreR + 2)) {
+            recoilUnderPullFramesRef.current += 1;
+          } else if (dy > coreR + 2) {
+            recoilOverPullFramesRef.current += 1;
+          }
+
+          if (now - recoilLastBulletTimeRef.current >= 95) {
+            recoilLastBulletTimeRef.current = now;
+            addParticles(
+              aimX,
+              aimY,
+              isOnCenter ? '#34D399' : '#FF4655',
+              isOnCenter ? 5 : 4
+            );
+          }
+        }
+
+        // เส้นไกด์แนวตั้งช่วยมองระดับหัวเป้า
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(targetX, 70);
+        ctx.lineTo(targetX, CANVAS_H - 40);
+        ctx.moveTo(targetX - 80, targetY);
+        ctx.lineTo(targetX + 80, targetY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // เป้าวงกลมตรงกลาง (Center Zone)
+        ctx.beginPath();
+        ctx.arc(targetX, targetY, outerR, 0, Math.PI * 2);
+        ctx.fillStyle = firing && isOnCenter ? 'rgba(52, 211, 153, 0.14)' : 'rgba(167, 139, 250, 0.08)';
+        ctx.fill();
+        ctx.strokeStyle = firing && isOnCenter ? '#34D399' : 'rgba(167, 139, 250, 0.45)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(targetX, targetY, coreR, 0, Math.PI * 2);
+        ctx.fillStyle = firing && isOnCenter ? 'rgba(52, 211, 153, 0.3)' : 'rgba(167, 139, 250, 0.22)';
+        ctx.fill();
+        ctx.strokeStyle = firing && isOnCenter ? '#34D399' : '#A78BFA';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        // จุดเป้าที่ลอยขึ้นตามแรงดีดปืน (Recoil Reticle)
+        if (recoilRiseRef.current > 2) {
+          ctx.strokeStyle = 'rgba(255, 70, 85, 0.45)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(cross.x, cross.y);
+          ctx.lineTo(aimX, aimY);
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(aimX, aimY, 8, 0, Math.PI * 2);
+        ctx.fillStyle = firing ? (isOnCenter ? '#34D399' : '#FF4655') : '#A78BFA';
+        ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        // Recoil Burst Meter มุมบนซ้าย
+        const recoilPctBar = Math.min(100, Math.round((recoilRiseRef.current / 175) * 100));
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+        ctx.fillRect(24, 24, 180, 38);
+        ctx.strokeStyle = burstOverheated ? '#FBBF24' : '#334155';
+        ctx.strokeRect(24, 24, 180, 38);
+
+        ctx.fillStyle = '#CBD5E1';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(`RECOIL LEVEL: ${recoilPctBar}%`, 32, 39);
+
+        ctx.fillStyle = '#1E293B';
+        ctx.fillRect(32, 46, 164, 7);
+        ctx.fillStyle = burstOverheated ? '#FBBF24' : isOnCenter ? '#34D399' : '#FF4655';
+        ctx.fillRect(32, 46, (164 * recoilPctBar) / 100, 7);
+
+        // สถานะช่วยเตือนสดกลางจอ
+        ctx.textAlign = 'center';
+        ctx.font = 'bold 12px sans-serif';
+        if (!firing) {
+          ctx.fillStyle = '#C4B5FD';
+          ctx.fillText('คลิกเมาส์ซ้ายค้างในวงกลางแล้วลากเมาส์ลงเพื่อเลี้ยงเป้าให้ตรงจุด', targetX, 68);
+        } else if (burstOverheated) {
+          ctx.fillStyle = '#FBBF24';
+          ctx.fillText('⚠ แรงดีดสุดแล้ว! ปล่อยคลิกซ้ายเพื่อรีเซ็ต Burst', targetX, 68);
+        } else if (isOnCenter && dist <= coreR + 6) {
+          ctx.fillStyle = '#34D399';
+          ctx.fillText('✓ คุมแรงดีดนิ่ง (LOCKED CENTER)', targetX, 68);
+        } else if (dy < -coreR) {
+          ctx.fillStyle = '#F87171';
+          ctx.fillText('↓ กระสุนเหิน (Under-pull) ลากเมาส์ลงอีก!', targetX, 68);
+        } else {
+          ctx.fillStyle = '#38BDF8';
+          ctx.fillText('↑ ดึงลึกเกิน (Over-pull) ผ่อนมือขึ้นเล็กน้อย!', targetX, 68);
+        }
+      }
+
+      // ด่าน 5: Micro-Correction & Angle Hold (ดักขอบกำแพง + ขยับข้อมือระยะสั้น)
+      if (currentStage === 'micro') {
+        const wallEdgeX = 380;
+        const holdY = 215;
+
+        // กราฟิกกำแพงฝั่งซ้าย + ขอบกำแพงแนวตั้งตรงกลางจอ
+        ctx.fillStyle = '#161E2E';
+        ctx.fillRect(0, 35, wallEdgeX, CANVAS_H - 70);
+
+        // เส้นลายคอนกรีตบนกำแพง
+        ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+        ctx.lineWidth = 1;
+        for (let wy = 75; wy < CANVAS_H - 50; wy += 45) {
+          ctx.beginPath();
+          ctx.moveTo(20, wy);
+          ctx.lineTo(wallEdgeX - 8, wy);
+          ctx.stroke();
+        }
+
+        // เส้นแนวตั้งขอบกำแพงตรงกลางจอ (Wall Corner Seam)
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(wallEdgeX, 35);
+        ctx.lineTo(wallEdgeX, CANVAS_H - 35);
+        ctx.stroke();
+
+        // เส้นระดับหัว (Head Level Guide) + จุดแนะนำ Pre-Aim
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(wallEdgeX + 8, holdY);
+        ctx.lineTo(CANVAS_W - 60, holdY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.beginPath();
+        ctx.arc(wallEdgeX + 20, holdY, 15, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText('WALL COVER (ขอบกำแพง)', wallEdgeX - 14, 58);
+
+        let mt = microTargetRef.current;
+        if (!mt) {
+          scheduleNextMicroPeek(now, true);
+          mt = microTargetRef.current;
+        }
+
+        if (mt) {
+          if (mt.status === 'waiting' && now >= mt.nextSpawnAt) {
+            mt.status = 'peeking';
+            mt.spawnTime = now;
+            mt.expireAt = now + (mt.peekType === 'wide' ? 1200 : 980);
+            microPeeksTotalRef.current += 1;
+            setMicroPeeksTotal(microPeeksTotalRef.current);
+          }
+
+          if (mt.status === 'peeking' && !mt.hit) {
+            const elapsedPeek = now - mt.spawnTime;
+            const swingDuration = mt.peekType === 'wide' ? 210 : 135;
+            const progress = Math.min(1, elapsedPeek / swingDuration);
+            // Smooth ease-out peek out from behind wall
+            const eased = 1 - Math.pow(1 - progress, 3);
+            mt.currentX = mt.startX + (mt.endX - mt.startX) * eased;
+
+            // Jiggle peek เริ่มหดกลับช่วงท้ายถ้าเลย 75% ของเวลา
+            const totalLife = mt.expireAt - mt.spawnTime;
+            if (mt.peekType === 'jiggle' && elapsedPeek > totalLife * 0.72) {
+              const tuckRatio = (elapsedPeek - totalLife * 0.72) / (totalLife * 0.28);
+              mt.currentX = mt.endX - (mt.endX - mt.startX) * Math.min(1, tuckRatio);
+            }
+
+            if (now >= mt.expireAt) {
+              addFloatingText(wallEdgeX + 36, mt.y - 16, 'ESCAPED', '#FBBF24');
+              scheduleNextMicroPeek(now);
+            } else {
+              // Clip target strictly outside the wall so it emerges realistically from behind the edge
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(wallEdgeX + 1, 35, CANVAS_W - wallEdgeX, CANVAS_H - 70);
+              ctx.clip();
+
+              // Pulse glow on head target
+              ctx.beginPath();
+              ctx.arc(mt.currentX, mt.y, mt.radius * 1.8, 0, Math.PI * 2);
+              ctx.fillStyle = 'rgba(255, 70, 85, 0.14)';
+              ctx.fill();
+
+              // Red head-sized circle
+              ctx.beginPath();
+              ctx.arc(mt.currentX, mt.y, mt.radius, 0, Math.PI * 2);
+              ctx.fillStyle = 'rgba(255, 70, 85, 0.85)';
+              ctx.fill();
+              ctx.strokeStyle = '#FECDD3';
+              ctx.lineWidth = 2;
+              ctx.stroke();
+
+              ctx.beginPath();
+              ctx.arc(mt.currentX, mt.y, 3, 0, Math.PI * 2);
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fill();
+
+              ctx.restore();
+            }
+          }
+        }
+
+        ctx.fillStyle = '#CBD5E1';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          mt?.status === 'peeking'
+            ? mt.peekType === 'wide'
+              ? '⚡ WIDE SWING! ขยับข้อมือยิงให้ทัน'
+              : '⚡ JIGGLE PEEK! คลิกยิงหัวทันที'
+            : 'ถือเป้าดักใกล้ขอบกำแพง (Pre-aim) รอศัตรูโผล่...',
+          wallEdgeX + 14,
+          58
+        );
+      }
+
       // Particles
       const remainingParticles: Particle[] = [];
       for (const p of particlesRef.current) {
@@ -764,7 +1188,7 @@ export function SensFinderView() {
 
     rafRef.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [phase, running, waitingForClickToStart, currentModeMeta.stageDurationSec, transitionToStage, finishAllStages, sens, dpi]);
+  }, [phase, running, waitingForClickToStart, currentModeMeta.stageDurationSec, transitionToStage, finishAllStages, sens, dpi, addParticles, addFloatingText, scheduleNextMicroPeek]);
 
   // ระบบควบคุมเมาส์และจับพิกัดตรงตามปลายเมาส์จริงบน Canvas (1:1 Direct Tracking)
   // ลากได้สุดขอบจอและขอบ Canvas ทุกทิศทาง 100% ไม่ติดกรอบ
@@ -791,8 +1215,7 @@ export function SensFinderView() {
     []
   );
 
-  // ดักจับการเคลื่อนที่ของเมาส์ทั่วทั้งหน้าจอ (Window-level mouse tracking)
-  // ป้องกันเป้าค้างหรือหยุดเดินเมื่อลากเมาส์เร็วหรือเคอร์เซอร์ออกนอก Canvas
+  // ดักจับ mouseup ทั่วหน้าจอเพื่อรีเซ็ตแรงดีดในด่าน 4 ได้ทันทีแม้ลากออกนอกกรอบ
   useEffect(() => {
     if (phase !== 'test') return;
 
@@ -800,17 +1223,38 @@ export function SensFinderView() {
       updateCrosshairPos(e.clientX, e.clientY);
     };
 
+    const handleWindowMouseUp = () => {
+      if (stageRef.current === 'recoil' && recoilIsFiringRef.current) {
+        recoilIsFiringRef.current = false;
+        if (recoilBurstDurRef.current >= 0.4) {
+          recoilBurstsRef.current += 1;
+          setRecoilBurstsCount(recoilBurstsRef.current);
+          addFloatingText(CANVAS_W / 2, 165, 'BURST RESET ✓', '#A78BFA');
+        }
+        recoilBurstDurRef.current = 0;
+      }
+    };
+
     window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
     return () => {
       window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
     };
-  }, [phase, updateCrosshairPos]);
+  }, [phase, updateCrosshairPos, addFloatingText]);
 
-  const handleMouseMove = useCallback(
+  const handleCanvasMouseDown = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
+      if (phase !== 'test' || waitingForClickToStart) return;
+      if (e.button !== 0) return;
       updateCrosshairPos(e.clientX, e.clientY);
+      if (stageRef.current === 'recoil') {
+        recoilIsFiringRef.current = true;
+        recoilBurstDurRef.current = 0;
+        recoilLastBulletTimeRef.current = 0;
+      }
     },
-    [updateCrosshairPos]
+    [phase, waitingForClickToStart, updateCrosshairPos]
   );
 
   // คลิกยิงเป้าหมาย
@@ -827,9 +1271,9 @@ export function SensFinderView() {
         if (dist <= 48) {
           setWaitingForClickToStart(false);
           stageStartTimeRef.current = performance.now();
-          spawnFlickTarget(); // เปลี่ยนเป้าเป็นเป้าสุ่มขนาดเล็กปกติ
+          spawnFlickTarget();
           setRunning(true);
-          setBannerMessage('🎯 ด่าน 1/3: Flick & Micro-Adjust (ยิงเป้าสุ่มขนาดเล็ก)');
+          setBannerMessage('🎯 ด่าน 1/5: Flick & Micro-Adjust (ยิงเป้าสุ่มขนาดเล็ก)');
           setTimeout(() => setBannerMessage(null), 2500);
         } else {
           addFloatingText(cross.x, cross.y - 10, 'คลิกที่เป้าตรงกลาง!', '#FBBF24');
@@ -911,8 +1355,38 @@ export function SensFinderView() {
           addFloatingText(cross.x, cross.y - 10, 'MISS', '#F87171');
         }
       }
+
+      // ด่าน 5: Micro-Correction & Angle Hold
+      if (currentStage === 'micro') {
+        const mt = microTargetRef.current;
+        if (!mt || mt.status !== 'peeking' || mt.hit) {
+          addFloatingText(cross.x, cross.y - 12, 'รอเป้าโผล่ก่อน!', '#94A3B8');
+          return;
+        }
+
+        setMicroTotalShots((prev) => prev + 1);
+        const dist = Math.hypot(cross.x - mt.currentX, cross.y - mt.y);
+
+        if (dist <= mt.radius + 3) {
+          mt.hit = true;
+          microHitsRef.current += 1;
+          setMicroHits(microHitsRef.current);
+          const reactionMs = Math.max(110, Math.round(now - mt.spawnTime));
+          setMicroReactions((prev) => [...prev, reactionMs]);
+          addParticles(mt.currentX, mt.y, '#38BDF8', 16);
+          addFloatingText(
+            mt.currentX,
+            mt.y - 16,
+            `${reactionMs}ms · ${mt.peekType === 'wide' ? 'WIDE' : 'JIGGLE'}`,
+            '#34D399'
+          );
+          scheduleNextMicroPeek(now);
+        } else {
+          addFloatingText(cross.x, cross.y - 12, 'MISS', '#F87171');
+        }
+      }
     },
-    [phase, waitingForClickToStart, updateCrosshairPos, spawnFlickTarget, addParticles, addFloatingText]
+    [phase, waitingForClickToStart, updateCrosshairPos, spawnFlickTarget, addParticles, addFloatingText, scheduleNextMicroPeek]
   );
 
   // คำนวณผลและเรียก AI วิเคราะห์อัตโนมัติเมื่อเข้าสู่หน้า result
@@ -974,14 +1448,14 @@ export function SensFinderView() {
         <div>
           <div className="flex items-center gap-2">
             <h1 className="font-display text-xl font-bold text-[#F1F5F9]">
-              🎯 AI Sens &amp; DPI Finder (3 ด่านต่อเนื่อง)
+              🎯 AI Sens &amp; DPI Finder ({STAGE_COUNT} ด่านต่อเนื่อง)
             </h1>
             <span className="border border-[#FBBF24]/50 bg-[#FBBF24]/10 px-2 py-0.5 text-[10px] font-bold text-[#FBBF24]">
               VCT Pro Aim Engine
             </span>
           </div>
           <p className="mt-1 text-sm text-[#94A3B8]">
-            ทดสอบ 3 ด่านต่อเนื่อง (Flick &bull; Tracking &bull; Switch) พร้อมระบบจำลองความไวจริงบน Canvas เพื่อหา Sens ที่เหมาะสมที่สุด
+            ทดสอบ 5 ด่านครบเครื่อง Valorant (Flick &bull; Tracking &bull; Switch &bull; Recoil &bull; Angle Hold) เพื่อหาค่า Sens และ DPI ที่สมดุลที่สุด
           </p>
         </div>
 
@@ -1079,46 +1553,71 @@ export function SensFinderView() {
           </div>
         </section>
 
-        {/* ขั้นตอน 2: มินิเกม 3 ด่านต่อเนื่อง */}
+        {/* ขั้นตอน 2: มินิเกม 5 ด่านต่อเนื่อง */}
         <section className="space-y-3 border border-[#263145] bg-[#111620] p-4 lg:p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-sm font-bold text-[#FBBF24]">
               <Timer className="h-4 w-4" />
-              ขั้นตอน 2 · มินิเกมทดสอบ 3 ด่านต่อเนื่อง (โหมด {currentModeMeta.label})
+              ขั้นตอน 2 · มินิเกมทดสอบ {STAGE_COUNT} ด่านต่อเนื่อง (โหมด {currentModeMeta.label})
             </h2>
             {phase === 'test' && (
               <span className="flex items-center gap-1.5 border border-[#34D399]/40 bg-[#34D399]/10 px-2 py-0.5 text-xs font-bold text-[#34D399]">
                 <Activity className="h-3 w-3 animate-pulse" />
-                {stage === 'flick' ? 'ด่าน 1 Flick' : stage === 'tracking' ? 'ด่าน 2 Tracking' : 'ด่าน 3 Switch'} ({timeLeft}s)
+                {stage === 'flick'
+                  ? 'ด่าน 1 Flick'
+                  : stage === 'tracking'
+                  ? 'ด่าน 2 Tracking'
+                  : stage === 'switching'
+                  ? 'ด่าน 3 Switch'
+                  : stage === 'recoil'
+                  ? 'ด่าน 4 Recoil'
+                  : 'ด่าน 5 Angle Hold'}{' '}
+                ({timeLeft}s)
               </span>
             )}
           </div>
 
           {phase === 'setup' && (
             <div className="space-y-3">
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
                 <div className="border border-[#263145] bg-[#0B0E14] p-3">
                   <div className="text-xs font-bold text-[#FF4655]">
-                    ด่าน 1 ({currentModeMeta.stageDurationSec}s) · Flick &amp; Micro-Adjust
+                    ด่าน 1 ({currentModeMeta.stageDurationSec}s) · Flick
                   </div>
                   <div className="mt-1 text-[11px] leading-relaxed text-[#94A3B8]">
-                    ยิงเป้าสุ่มขนาดเล็ก วัดค่า Overshoot %, Undershoot % และเวลาแก้เป้า
+                    ยิงเป้าสุ่มขนาดเล็ก วัด Overshoot %, Undershoot % และเวลาแก้เป้า
                   </div>
                 </div>
                 <div className="border border-[#263145] bg-[#0B0E14] p-3">
                   <div className="text-xs font-bold text-[#22D3EE]">
-                    ด่าน 2 ({currentModeMeta.stageDurationSec}s) · Smooth Tracking
+                    ด่าน 2 ({currentModeMeta.stageDurationSec}s) · Tracking
                   </div>
                   <div className="mt-1 text-[11px] leading-relaxed text-[#94A3B8]">
-                    เลี้ยงเป้าตามวงกลมเคลื่อนที่ซ้าย-ขวา วัด Time on Target (%) และความนิ่ง
+                    เลี้ยงเป้าตามวงกลมเคลื่อนที่ วัด Time on Target (%) และความนิ่ง
                   </div>
                 </div>
                 <div className="border border-[#263145] bg-[#0B0E14] p-3">
                   <div className="text-xs font-bold text-[#FBBF24]">
-                    ด่าน 3 ({currentModeMeta.stageDurationSec}s) · Multi-Target Switch
+                    ด่าน 3 ({currentModeMeta.stageDurationSec}s) · Switch
                   </div>
                   <div className="mt-1 text-[11px] leading-relaxed text-[#94A3B8]">
                     ยิงเป้าสลับซ้าย-กลาง-ขวา วัดความเร็วกวาดเมาส์ (Sweep Speed)
+                  </div>
+                </div>
+                <div className="border border-[#A78BFA]/40 bg-[#0B0E14] p-3">
+                  <div className="text-xs font-bold text-[#A78BFA]">
+                    ด่าน 4 ({currentModeMeta.stageDurationSec}s) · Recoil Control
+                  </div>
+                  <div className="mt-1 text-[11px] leading-relaxed text-[#94A3B8]">
+                    คลิกค้างแล้วลากเมาส์ลงเลี้ยงเป้าให้ตรงกลาง + ปล่อยคลิกรีเซ็ต Burst
+                  </div>
+                </div>
+                <div className="border border-[#38BDF8]/40 bg-[#0B0E14] p-3">
+                  <div className="text-xs font-bold text-[#38BDF8]">
+                    ด่าน 5 ({currentModeMeta.stageDurationSec}s) · Angle Hold
+                  </div>
+                  <div className="mt-1 text-[11px] leading-relaxed text-[#94A3B8]">
+                    ดักขอบกำแพงยิงเป้าโผล่แบบ Jiggle/Wide Swing วัด Reaction &amp; Micro-Adjust
                   </div>
                 </div>
               </div>
@@ -1130,7 +1629,7 @@ export function SensFinderView() {
                 className="flex items-center gap-2 bg-[#FF4655] px-6 py-3 text-sm font-bold text-white transition-all hover:bg-[#E03545] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Crosshair className="h-4 w-4" />
-                เริ่มทดสอบ 3 ด่านต่อเนื่อง ({currentModeMeta.totalDurationSec} วินาที)
+                เริ่มทดสอบ {STAGE_COUNT} ด่านต่อเนื่อง ({currentModeMeta.totalDurationSec} วินาที)
               </button>
             </div>
           )}
@@ -1144,34 +1643,52 @@ export function SensFinderView() {
                   : 'space-y-2'
               }
             >
-              {/* แถบสถานะ 3 ด่าน */}
-              <div className="grid grid-cols-3 gap-1.5 text-center text-xs shrink-0">
+              {/* แถบสถานะ 5 ด่าน */}
+              <div className="grid grid-cols-5 gap-1.5 text-center text-[11px] sm:text-xs shrink-0">
                 <div
-                  className={`border py-1.5 font-bold transition-all ${
+                  className={`border py-1.5 font-bold transition-all whitespace-nowrap px-1 ${
                     stage === 'flick'
                       ? 'border-[#FF4655] bg-[#FF4655]/20 text-[#FF4655]'
                       : 'border-[#263145] bg-[#0B0E14] text-[#64748B]'
                   }`}
                 >
-                  ด่าน 1: Flick
+                  1. Flick
                 </div>
                 <div
-                  className={`border py-1.5 font-bold transition-all ${
+                  className={`border py-1.5 font-bold transition-all whitespace-nowrap px-1 ${
                     stage === 'tracking'
                       ? 'border-[#22D3EE] bg-[#22D3EE]/20 text-[#22D3EE]'
                       : 'border-[#263145] bg-[#0B0E14] text-[#64748B]'
                   }`}
                 >
-                  ด่าน 2: Tracking
+                  2. Tracking
                 </div>
                 <div
-                  className={`border py-1.5 font-bold transition-all ${
+                  className={`border py-1.5 font-bold transition-all whitespace-nowrap px-1 ${
                     stage === 'switching'
                       ? 'border-[#FBBF24] bg-[#FBBF24]/20 text-[#FBBF24]'
                       : 'border-[#263145] bg-[#0B0E14] text-[#64748B]'
                   }`}
                 >
-                  ด่าน 3: Switch
+                  3. Switch
+                </div>
+                <div
+                  className={`border py-1.5 font-bold transition-all whitespace-nowrap px-1 ${
+                    stage === 'recoil'
+                      ? 'border-[#A78BFA] bg-[#A78BFA]/20 text-[#A78BFA]'
+                      : 'border-[#263145] bg-[#0B0E14] text-[#64748B]'
+                  }`}
+                >
+                  4. Recoil
+                </div>
+                <div
+                  className={`border py-1.5 font-bold transition-all whitespace-nowrap px-1 ${
+                    stage === 'micro'
+                      ? 'border-[#38BDF8] bg-[#38BDF8]/20 text-[#38BDF8]'
+                      : 'border-[#263145] bg-[#0B0E14] text-[#64748B]'
+                  }`}
+                >
+                  5. Angle Hold
                 </div>
               </div>
 
@@ -1193,6 +1710,7 @@ export function SensFinderView() {
                   ref={canvasRef}
                   width={CANVAS_W}
                   height={CANVAS_H}
+                  onMouseDown={handleCanvasMouseDown}
                   onClick={handleCanvasClick}
                   className={
                     fullscreenState !== 'none'
@@ -1207,9 +1725,11 @@ export function SensFinderView() {
               <div className="flex flex-wrap items-center justify-between text-xs text-[#94A3B8] shrink-0">
                 <span>
                   {waitingForClickToStart && '🎯 คลิกที่เป้าตรงกลางเพื่อเริ่มจับเวลา'}
-                  {!waitingForClickToStart && stage === 'flick' && `ยิงเป้าสุ่มขนาดเล็ก | โดน: ${flickHits} | แม่น: ${stats.flickAccuracyPct}%`}
-                  {!waitingForClickToStart && stage === 'tracking' && `เลี้ยงเป้าตามการเคลื่อนที่ | เกาะเป้า: ${stats.trackingPct}% | ความนิ่ง: ${stats.stabilityScore}%`}
-                  {!waitingForClickToStart && stage === 'switching' && `กวาดเมาส์ยิงเป้า ACTIVE สีส้ม | โดน: ${switchHits} เป้า`}
+                  {!waitingForClickToStart && stage === 'flick' && `ด่าน 1/5: ยิงเป้าสุ่มขนาดเล็ก | โดน: ${flickHits} | แม่น: ${stats.flickAccuracyPct}%`}
+                  {!waitingForClickToStart && stage === 'tracking' && `ด่าน 2/5: เลี้ยงเป้าตามการเคลื่อนที่ | เกาะเป้า: ${stats.trackingPct}% | ความนิ่ง: ${stats.stabilityScore}%`}
+                  {!waitingForClickToStart && stage === 'switching' && `ด่าน 3/5: กวาดเมาส์ยิงเป้า ACTIVE สีส้ม | โดน: ${switchHits} เป้า`}
+                  {!waitingForClickToStart && stage === 'recoil' && `ด่าน 4/5: คลิกซ้ายค้างในวงกลางแล้วลากเมาส์ลงเลี้ยงเป้า | ปล่อยคลิกรีเซ็ตแรงดีด (ทำไปแล้ว ${recoilBurstsCount} รอบ)`}
+                  {!waitingForClickToStart && stage === 'micro' && `ด่าน 5/5: ถือเป้าใกล้ขอบกำแพงรอหัวแดงโผล่ | โดน: ${microHits}/${microPeeksTotal} | แม่นข้อมือ: ${stats.microAccuracyPct}%`}
                 </span>
                 <div className="flex items-center gap-3">
                   {!waitingForClickToStart && (
@@ -1231,7 +1751,7 @@ export function SensFinderView() {
 
           {phase === 'result' && (
             <div className="space-y-4">
-              <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {/* ด่าน 1 */}
                 <div className="border border-[#FF4655]/40 bg-[#0B0E14] p-3">
                   <div className="flex items-center justify-between">
@@ -1315,6 +1835,73 @@ export function SensFinderView() {
                     ความแม่นยำขณะกวาดสลับเป้า: {stats.switchAccuracyPct}%
                   </p>
                 </div>
+
+                {/* ด่าน 4: Recoil Control & Burst */}
+                <div className="border border-[#A78BFA]/40 bg-[#0B0E14] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#A78BFA]">ด่าน 4: Recoil Control</span>
+                    <span className="text-[10px] text-[#94A3B8]">Vertical &amp; Burst</span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-2 text-center">
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#34D399]">
+                        {stats.recoilStabilityPct}%
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">ความนิ่งแนวตั้ง</div>
+                    </div>
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#A78BFA]">
+                        {stats.recoilBurstsCount} รอบ
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">Burst Reset</div>
+                    </div>
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#F87171]">
+                        {stats.recoilUnderPullPct}%
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">Under-pull (ไม่สุด)</div>
+                    </div>
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#38BDF8]">
+                        {stats.recoilOverPullPct}%
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">Over-pull (ลึกเกิน)</div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* ด่าน 5: Micro-Correction & Angle Hold */}
+                <div className="border border-[#38BDF8]/40 bg-[#0B0E14] p-3 sm:col-span-2 lg:col-span-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#38BDF8]">
+                      ด่าน 5: Micro-Correction &amp; Angle Hold
+                    </span>
+                    <span className="text-[10px] text-[#94A3B8]">Jiggle &amp; Wide Swing</span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-2 text-center">
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#38BDF8]">
+                        {stats.microReactionMs}ms
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">Reaction Time</div>
+                    </div>
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#34D399]">
+                        {stats.microAccuracyPct}%
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">แม่นยำข้อมือระยะสั้น</div>
+                    </div>
+                    <div className="border border-[#263145] bg-[#111620] p-1.5">
+                      <div className="font-mono-tabular text-sm font-bold text-[#F1F5F9]">
+                        {stats.microHits}/{stats.microPeeksTotal}
+                      </div>
+                      <div className="text-[10px] text-[#94A3B8]">ยิงทันเป้าโผล่</div>
+                    </div>
+                  </div>
+                  <p className="mt-2 text-[10px] text-[#64748B]">
+                    วัดความเร็วตอบสนองและการขยับข้อมือระยะสั้นจากขอบกำแพง (Jiggle Peek &amp; Wide Swing)
+                  </p>
+                </div>
               </div>
 
               <button
@@ -1322,7 +1909,7 @@ export function SensFinderView() {
                 onClick={startTest}
                 className="border border-[#263145] bg-[#171E2B] px-4 py-2 text-xs font-semibold text-[#CBD5E1] transition-colors hover:border-[#FF4655] hover:text-[#F1F5F9]"
               >
-                🔄 ทดสอบ 3 ด่านใหม่อีกครั้ง
+                🔄 ทดสอบ {STAGE_COUNT} ด่านใหม่อีกครั้ง
               </button>
             </div>
           )}
@@ -1343,7 +1930,7 @@ export function SensFinderView() {
                   </span>
                 </div>
                 <p className="text-xs text-[#94A3B8] mt-0.5">
-                  วิเคราะห์จากสถิติจริงทั้ง 3 ด่าน + เวลาทดสอบ {currentModeMeta.totalDurationSec} วินาที ด้วย Gemini 3.8 Flash
+                  คำนวณร่วมกันจากสถิติทั้ง {STAGE_COUNT} ด่าน (Flick, Tracking, Switch, Recoil, Micro-Correction) · รวม {currentModeMeta.totalDurationSec} วินาที
                 </p>
               </div>
 
@@ -1514,6 +2101,58 @@ export function SensFinderView() {
                     </ul>
                   </div>
                 </div>
+
+                {/* วิเคราะห์จุดเด่น & จุดที่ควรปรับครบทั้ง 5 ด่าน */}
+                {aiResult.stageFeedback && aiResult.stageFeedback.length > 0 && (
+                  <div className="space-y-2 border border-[#263145] bg-[#0B0E14] p-3.5">
+                    <h4 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#22D3EE]">
+                      <Activity className="h-4 w-4" />
+                      ประเมินจุดเด่น &amp; จุดที่ควรปรับรายด่าน (ครบ 5 ด่าน)
+                    </h4>
+                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {aiResult.stageFeedback.map((item) => {
+                        const statusText =
+                          item.status === 'strong'
+                            ? 'โดดเด่น'
+                            : item.status === 'improve'
+                            ? 'ควรพัฒนา'
+                            : 'สมดุล';
+                        const statusColor =
+                          item.status === 'strong'
+                            ? 'border-[#34D399]/40 bg-[#34D399]/10 text-[#34D399]'
+                            : item.status === 'improve'
+                            ? 'border-[#F87171]/40 bg-[#F87171]/10 text-[#F87171]'
+                            : 'border-[#FBBF24]/40 bg-[#FBBF24]/10 text-[#FBBF24]';
+
+                        return (
+                          <div
+                            key={item.stage}
+                            className="flex flex-col justify-between border border-[#263145] bg-[#111620] p-3"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-[#F1F5F9]">
+                                  {item.name}
+                                </span>
+                                <span
+                                  className={`shrink-0 border px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${statusColor}`}
+                                >
+                                  {statusText}
+                                </span>
+                              </div>
+                              <p className="mt-2 text-[11px] leading-relaxed text-[#A7F3D0]">
+                                <strong className="text-[#34D399]">จุดเด่น:</strong> {item.strength}
+                              </p>
+                              <p className="mt-1 text-[11px] leading-relaxed text-[#CBD5E1]">
+                                <strong className="text-[#FBBF24]">ควรปรับ:</strong> {item.improvement}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* คำแนะนำวิธีปรับตัวแบบโค้ชมืออาชีพ */}
                 <div className="space-y-2 border border-[#FBBF24]/40 bg-[#0B0E14] p-3.5">
