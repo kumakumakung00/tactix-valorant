@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ExportModal } from './components/ExportModal';
 import { Header } from './components/Header';
 import { LiveMatchState, LiveMatchView } from './components/LiveMatchView';
+import { Crosshair, Eye } from 'lucide-react';
 import { CrosshairsView } from './components/CrosshairsView';
 import { SensFinderView } from './components/SensFinderView';
+import { VisualColorTestView } from './components/VisualColorTestView';
 import { TrainingHubView } from './components/TrainingHubView';
 import { StrategyPanel } from './components/StrategyPanel';
 import { TacticalBoard } from './components/TacticalBoard';
@@ -134,6 +136,7 @@ export default function App() {
   }, [liveMatchState]);
 
   const [activeView, setActiveView] = useState<AppView>('board');
+  const [finderMode, setFinderMode] = useState<'sens' | 'visual'>('sens');
   const [mobilePanel, setMobilePanel] = useState<'board' | 'notes'>('board');
   const [exportOpen, setExportOpen] = useState(false);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
@@ -663,7 +666,13 @@ export default function App() {
 
       {(activeView === 'training' || activeView === 'progress') && (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <TrainingHubView agents={agents} />
+          <TrainingHubView
+            agents={agents}
+            onOpenVisualTest={() => {
+              setFinderMode('visual');
+              setActiveView('sensfinder');
+            }}
+          />
         </div>
       )}
 
@@ -675,7 +684,37 @@ export default function App() {
 
       {activeView === 'sensfinder' && (
         <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
-          <SensFinderView />
+          <div className="shrink-0 border-b border-[#263145] bg-[#111620] px-4 py-2">
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFinderMode('sens')}
+                className={`flex items-center gap-2 border px-3.5 py-1.5 text-xs font-bold transition-colors ${
+                  finderMode === 'sens'
+                    ? 'border-[#FF4655] bg-[#FF4655]/15 text-[#FF4655]'
+                    : 'border-[#263145] bg-[#0B0E14] text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+                <span>AI Sens &amp; DPI Finder</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFinderMode('visual')}
+                className={`flex items-center gap-2 border px-3.5 py-1.5 text-xs font-bold transition-colors ${
+                  finderMode === 'visual'
+                    ? 'border-[#22D3EE] bg-[#22D3EE]/15 text-[#22D3EE]'
+                    : 'border-[#263145] bg-[#0B0E14] text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>AI Visual &amp; Color Test (ทดสอบสีศัตรู &amp; สีเป้าเล็ง)</span>
+              </button>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            {finderMode === 'sens' ? <SensFinderView /> : <VisualColorTestView />}
+          </div>
         </div>
       )}
 

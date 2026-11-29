@@ -9,6 +9,7 @@ import {
   CheckSquare,
   Clock,
   Crosshair,
+  Eye,
   Flame,
   Lightbulb,
   Pause,
@@ -346,9 +347,10 @@ function getInitialScoreLogs(): TrainingScoreLog[] {
 
 interface TrainingHubViewProps {
   agents: Agent[];
+  onOpenVisualTest?: () => void;
 }
 
-export function TrainingHubView({ agents }: TrainingHubViewProps) {
+export function TrainingHubView({ agents, onOpenVisualTest }: TrainingHubViewProps) {
   // Navigation / Selection States
   const [activeTab, setActiveTab] = useState<'pro' | 'warmup' | 'weakness'>('pro');
   const [selectedProId, setSelectedProId] = useState<string>(PRO_TRAINING_PROFILES[0].id);
@@ -766,6 +768,17 @@ export function TrainingHubView({ agents }: TrainingHubViewProps) {
                 </div>
               </div>
             </div>
+
+            {onOpenVisualTest && (
+              <button
+                type="button"
+                onClick={onOpenVisualTest}
+                className="flex items-center gap-2 border border-[#22D3EE]/50 bg-[#22D3EE]/15 px-3.5 py-2 text-xs font-bold text-[#22D3EE] transition-colors hover:bg-[#22D3EE]/25"
+              >
+                <Eye className="h-4 w-4" />
+                <span>AI Visual &amp; Color Test</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

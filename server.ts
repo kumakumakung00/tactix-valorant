@@ -639,6 +639,88 @@ async function createApp() {
     }
   });
 
+  app.post('/api/visual-analysis', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        prompt?: string;
+      };
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) {
+        return res.status(400).json({ error: 'Missing prompt' });
+      }
+
+      const ai = getAiClient();
+      const response = await callGeminiWithRetry(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are a Valorant Pro Visual Ergonomics & Aim Coach. Analyze the user reaction time (ms), accuracy (%), bright vs dark map performance, and crosshair time-to-target/miss-rate across all tested Valorant colors. Recommend the single best non-clashing Enemy Highlight + Crosshair pair in concise natural Thai.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              bestSetupHeadline: {
+                type: Type.STRING,
+                description:
+                  'ประโยคสรุปแนะนำ Best Setup ภาษาไทย เช่น "แนะนำให้ใช้ Enemy Highlight: ... คู่กับ Crosshair: ... เพราะ..." พร้อมตัวเลข ms จริงจากสถิติ',
+              },
+              recommendedEnemyColorId: {
+                type: Type.STRING,
+                description: 'One of: red, purple, yellow-p, yellow-d',
+              },
+              recommendedCrosshairColorId: {
+                type: Type.STRING,
+                description: 'One of: white, green, yellowgreen, cyan, pink, red, yellow',
+              },
+              eyeProfileSummary: {
+                type: Type.STRING,
+                description: 'สรุปจุดเด่นการตอบสนองของสายตาบนแมพสว่าง vs แมพมืด (2-3 ประโยคภาษาไทย)',
+              },
+              camouflageWarning: {
+                type: Type.STRING,
+                description: 'ข้อควรระวังเรื่องสีที่กลืนกับฉากหรือทำให้ตอบสนองช้า (1-2 ประโยคภาษาไทย)',
+              },
+              inGameTips: {
+                type: Type.ARRAY,
+                description: 'คำแนะนำตั้งค่าในเกม Valorant 3 ข้อสั้นๆ',
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              'bestSetupHeadline',
+              'recommendedEnemyColorId',
+              'recommendedCrosshairColorId',
+              'eyeProfileSummary',
+              'camouflageWarning',
+              'inGameTips',
+            ],
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        return res.status(502).json({ error: 'Empty AI response' });
+      }
+      return res.json({ rawText });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      if (message === 'MISSING_API_KEY') {
+        return res.status(503).json({ error: 'GEMINI_API_KEY is not configured' });
+      }
+      console.error('[/api/visual-analysis] error:', err);
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: message,
+      });
+    }
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
