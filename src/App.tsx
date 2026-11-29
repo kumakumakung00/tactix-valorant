@@ -2,10 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ExportModal } from './components/ExportModal';
 import { Header } from './components/Header';
 import { LiveMatchState, LiveMatchView } from './components/LiveMatchView';
-import { MyProgressView } from './components/MyProgressView';
 import { CrosshairsView } from './components/CrosshairsView';
 import { SensFinderView } from './components/SensFinderView';
-import { ProTrainingView } from './components/ProTrainingView';
+import { TrainingHubView } from './components/TrainingHubView';
 import { StrategyPanel } from './components/StrategyPanel';
 import { TacticalBoard } from './components/TacticalBoard';
 import { TeamLineupBar } from './components/TeamLineupBar';
@@ -619,15 +618,9 @@ export default function App() {
         </div>
       )}
 
-      {activeView === 'training' && (
+      {(activeView === 'training' || activeView === 'progress') && (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <ProTrainingView agents={agents} />
-        </div>
-      )}
-
-      {activeView === 'progress' && (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <MyProgressView />
+          <TrainingHubView agents={agents} />
         </div>
       )}
 

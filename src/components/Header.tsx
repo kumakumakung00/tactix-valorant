@@ -12,8 +12,7 @@ interface HeaderProps {
 const NAV_ITEMS: { id: AppView; label: string }[] = [
   { id: 'board', label: 'กระดานกลยุทธ์' },
   { id: 'livematch', label: 'แก้เกมเรียลไทม์ (Live Match)' },
-  { id: 'training', label: 'การฝึกเล่น' },
-  { id: 'progress', label: 'พัฒนาฝีมือ (My Progress)' },
+  { id: 'training', label: 'ศูนย์ฝึกซ้อม (Training Hub)' },
   { id: 'crosshairs', label: 'โค้ดเป้าเล็ง (Crosshairs)' },
   { id: 'sensfinder', label: 'AI Sens & DPI Finder' },
 ];
@@ -39,7 +38,7 @@ export function Header({
       {/* Zone 2: Concise single-line nav links */}
       <nav aria-label="เมนูหลัก" className="no-scrollbar flex items-center gap-6 overflow-x-auto">
         {NAV_ITEMS.map((item) => {
-          const isActive = activeView === item.id;
+          const isActive = activeView === item.id || (item.id === 'training' && activeView === 'progress');
           return (
             <button
               key={item.id}

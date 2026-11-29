@@ -198,12 +198,13 @@ export function SensFinderView() {
     switchTotalShots,
   ]);
 
-  // สร้างเป้าด่าน 1 (Flick & Micro-Adjust) — เว้นขอบบน-ล่างปลอดภัย ไม่ทับ Taskbar
+  // สร้างเป้าด่าน 1 (Flick & Micro-Adjust) — เว้นขอบปลอดภัย (Safe Padding)
+  // เว้นระยะจากขอบซ้าย-ขวาอย่างน้อย 100px, เว้นขอบบน 120px (กันทับแถบเวลา) และเว้นขอบล่างอย่างน้อย 140px (กันทับ Taskbar)
   const spawnFlickTarget = useCallback(() => {
     const radius = 16 + Math.random() * 6;
-    const padX = radius + 65;
-    const padTop = radius + 65;    // กันทับแถบแสดงเวลาด้านบน
-    const padBottom = radius + 95; // กันทับแถบ Taskbar ด้านล่าง (ปลอดภัย 100%)
+    const padX = 100;
+    const padTop = 120;
+    const padBottom = 140;
     flickTargetRef.current = {
       x: padX + Math.random() * (CANVAS_W - padX * 2),
       y: padTop + Math.random() * (CANVAS_H - padTop - padBottom),
@@ -215,12 +216,13 @@ export function SensFinderView() {
       firstProximityTime: undefined,
     };
   }, []);
-  // เริ่มด่าน 3 (Multi-Target Switch)
+
+  // เริ่มด่าน 3 (Multi-Target Switch) — ควบคุมพิกัดให้อยู่ใน Safe Padding
   const initSwitchTargets = useCallback(() => {
     const targets: SwitchTarget[] = [
-      { id: 0, x: 130 + Math.random() * 40, y: 190 + Math.random() * 70, radius: 24, label: 'L' },
-      { id: 1, x: 400 + (Math.random() - 0.5) * 40, y: 220 + (Math.random() - 0.5) * 60, radius: 24, label: 'M' },
-      { id: 2, x: 670 - Math.random() * 40, y: 190 + Math.random() * 70, radius: 24, label: 'R' },
+      { id: 0, x: 140 + Math.random() * 30, y: 190 + Math.random() * 40, radius: 24, label: 'L' },
+      { id: 1, x: 400 + (Math.random() - 0.5) * 40, y: 215 + (Math.random() - 0.5) * 40, radius: 24, label: 'M' },
+      { id: 2, x: 660 - Math.random() * 30, y: 190 + Math.random() * 40, radius: 24, label: 'R' },
     ];
     switchTargetsRef.current = targets;
     const startIdx = Math.random() > 0.5 ? 0 : 2;
@@ -591,11 +593,11 @@ export function SensFinderView() {
         }
       }
 
-      // ด่าน 2: Smooth Tracking
+      // ด่าน 2: Smooth Tracking (ควบคุมให้อยู่ใน Safe Padding: X: 100-700, Y: 120-310)
       if (currentStage === 'tracking') {
         const t = (now - stageStartTimeRef.current) / 1000;
-        const ttX = CANVAS_W / 2 + Math.sin(t * 1.5) * (CANVAS_W * 0.38) + Math.sin(t * 3.1) * 24;
-        const ttY = CANVAS_H / 2 + Math.cos(t * 1.05) * (CANVAS_H * 0.24);
+        const ttX = CANVAS_W / 2 + Math.sin(t * 1.5) * 240 + Math.sin(t * 3.1) * 20;
+        const ttY = 215 + Math.cos(t * 1.05) * 55;
         const radius = 28;
 
         const dist = Math.hypot(cross.x - ttX, cross.y - ttY);
@@ -723,12 +725,12 @@ export function SensFinderView() {
       }
       floatingTextsRef.current = remainingTexts;
 
-      // HUD: แสดงตัวคูณ Sens จำลอง
-      const sensMultiplier = sens > 0 ? (sens / 0.35).toFixed(2) : '1.00';
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.6)';
+      // HUD: แสดงค่า Sens และ eDPI ปัจจุบัน
+      const edpiDisplay = Math.round(dpi * sens);
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.7)';
       ctx.font = '10px monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(`Sens Factor: ${sensMultiplier}x (0.35 = 1.0x)`, CANVAS_W - 12, CANVAS_H - 12);
+      ctx.fillText(`Sens: ${sens} | DPI: ${dpi} | eDPI: ${edpiDisplay}`, CANVAS_W - 14, CANVAS_H - 14);
 
       // วาดเป้าเล็ง Crosshair (+) ตามปลายเมาส์จริงทันที
       const isClicked = now - clickFeedbackRef.current < 90;
@@ -762,38 +764,47 @@ export function SensFinderView() {
 
     rafRef.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [phase, running, waitingForClickToStart, currentModeMeta.stageDurationSec, transitionToStage, finishAllStages, sens]);
+  }, [phase, running, waitingForClickToStart, currentModeMeta.stageDurationSec, transitionToStage, finishAllStages, sens, dpi]);
 
-  // ระบบควบคุมเมาส์และจำลองความไวจริงบน Canvas
-  // คำนวณเป็นตัวคูณความเร็วของเป้า + เทียบกับศูนย์กลาง Canvas (เทียบมาตรฐาน Sens 0.35 = 1.0x)
+  // ระบบควบคุมเมาส์และจับพิกัดตรงตามปลายเมาส์จริงบน Canvas (1:1 Direct Tracking)
+  // ลากได้สุดขอบจอและขอบ Canvas ทุกทิศทาง 100% ไม่ติดกรอบ
   const updateCrosshairPos = useCallback(
     (clientX: number, clientY: number) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return;
+
       const scaleX = CANVAS_W / rect.width;
       const scaleY = CANVAS_H / rect.height;
 
-      // พิกัดเมาส์จริงบน Canvas
+      // พิกัดเมาส์จริงเทียบกับ Canvas rect
       const rawX = (clientX - rect.left) * scaleX;
       const rawY = (clientY - rect.top) * scaleY;
 
-      // จำลองความเร็วตาม Sens จริงเทียบกับศูนย์กลาง Canvas (Sens 0.35 = 1.0x)
-      const centerX = CANVAS_W / 2;
-      const centerY = CANVAS_H / 2;
-      const sensMultiplier = sens > 0 ? sens / 0.35 : 1.0;
-
-      const simX = centerX + (rawX - centerX) * sensMultiplier;
-      const simY = centerY + (rawY - centerY) * sensMultiplier;
-
+      // จับพิกัดตรง 1:1 ให้ลากได้สุดขอบทุกทิศทาง
       crosshairRef.current = {
-        x: Math.max(0, Math.min(CANVAS_W, simX)),
-        y: Math.max(0, Math.min(CANVAS_H, simY)),
+        x: Math.max(0, Math.min(CANVAS_W, rawX)),
+        y: Math.max(0, Math.min(CANVAS_H, rawY)),
       };
     },
-    [sens]
+    []
   );
+
+  // ดักจับการเคลื่อนที่ของเมาส์ทั่วทั้งหน้าจอ (Window-level mouse tracking)
+  // ป้องกันเป้าค้างหรือหยุดเดินเมื่อลากเมาส์เร็วหรือเคอร์เซอร์ออกนอก Canvas
+  useEffect(() => {
+    if (phase !== 'test') return;
+
+    const handleWindowMouseMove = (e: MouseEvent) => {
+      updateCrosshairPos(e.clientX, e.clientY);
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+    };
+  }, [phase, updateCrosshairPos]);
 
   const handleMouseMove = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -813,7 +824,7 @@ export function SensFinderView() {
       // ===== Click-to-Start: คลิกเป้าแรกตรงกลางเพื่อเริ่มจับเวลา =====
       if (waitingForClickToStart) {
         const dist = Math.hypot(cross.x - CANVAS_W / 2, cross.y - CANVAS_H / 2);
-        if (dist <= 36) {
+        if (dist <= 48) {
           setWaitingForClickToStart(false);
           stageStartTimeRef.current = performance.now();
           spawnFlickTarget(); // เปลี่ยนเป้าเป็นเป้าสุ่มขนาดเล็กปกติ
@@ -1021,8 +1032,8 @@ export function SensFinderView() {
                 cm/360: <strong className="text-[#CBD5E1]">{cm360Now} ซม.</strong>
               </span>
               <span>
-                ตัวคูณจำลองบน Canvas:{' '}
-                <strong className="text-[#34D399]">{(sens / 0.35).toFixed(2)}x</strong> (เทียบเคียง Sens 0.35 = 1.0x)
+                ระบบควบคุม:{' '}
+                <strong className="text-[#34D399]">1:1 Direct Tracking</strong> (ลากได้สุดขอบจอ ไม่ติดกรอบ)
               </span>
             </div>
           )}
@@ -1128,13 +1139,13 @@ export function SensFinderView() {
             <div
               ref={gameAreaRef}
               className={
-                fullscreenState === 'fallback'
-                  ? 'fixed inset-0 z-50 bg-[#0B0E14] flex flex-col overflow-hidden'
+                fullscreenState !== 'none'
+                  ? 'fixed inset-0 z-50 bg-[#0B0E14] flex flex-col justify-between p-4 sm:p-6 overflow-hidden select-none'
                   : 'space-y-2'
               }
             >
               {/* แถบสถานะ 3 ด่าน */}
-              <div className="grid grid-cols-3 gap-1.5 text-center text-xs">
+              <div className="grid grid-cols-3 gap-1.5 text-center text-xs shrink-0">
                 <div
                   className={`border py-1.5 font-bold transition-all ${
                     stage === 'flick'
@@ -1165,29 +1176,35 @@ export function SensFinderView() {
               </div>
 
               {bannerMessage && (
-                <div className="border border-[#FBBF24]/60 bg-[#FBBF24]/15 px-3 py-1.5 text-center text-xs font-bold text-[#FBBF24] animate-pulse">
+                <div className="border border-[#FBBF24]/60 bg-[#FBBF24]/15 px-3 py-1.5 text-center text-xs font-bold text-[#FBBF24] animate-pulse shrink-0">
                   {bannerMessage}
                 </div>
               )}
 
-              {/* Canvas พร้อม cursor: none และระบบจำลองความไวจริง */}
-              <canvas
-                ref={canvasRef}
-                width={CANVAS_W}
-                height={CANVAS_H}
-                onMouseMove={handleMouseMove}
-                onMouseEnter={handleMouseMove}
-                onClick={handleCanvasClick}
+              {/* Canvas Container พร้อม cursor: none และระบบจับพิกัดตรง */}
+              <div
                 className={
-                  fullscreenState === 'fallback'
-                    ? 'flex-1 w-full cursor-none bg-[#0B0E14]'
-                    : 'w-full cursor-none border border-[#263145] bg-[#0B0E14]'
+                  fullscreenState !== 'none'
+                    ? 'flex-1 w-full min-h-0 flex items-center justify-center my-1'
+                    : 'relative'
                 }
-                style={{ cursor: 'none' }}
-                aria-label="พื้นที่ทดสอบมินิเกมเล็งเป้า"
-              />
+              >
+                <canvas
+                  ref={canvasRef}
+                  width={CANVAS_W}
+                  height={CANVAS_H}
+                  onClick={handleCanvasClick}
+                  className={
+                    fullscreenState !== 'none'
+                      ? 'max-h-full max-w-full w-auto h-auto cursor-none border border-[#263145] bg-[#0B0E14] shadow-2xl aspect-[16/9]'
+                      : 'w-full cursor-none border border-[#263145] bg-[#0B0E14]'
+                  }
+                  style={{ cursor: 'none' }}
+                  aria-label="พื้นที่ทดสอบมินิเกมเล็งเป้า"
+                />
+              </div>
 
-              <div className="flex flex-wrap items-center justify-between text-xs text-[#94A3B8]">
+              <div className="flex flex-wrap items-center justify-between text-xs text-[#94A3B8] shrink-0">
                 <span>
                   {waitingForClickToStart && '🎯 คลิกที่เป้าตรงกลางเพื่อเริ่มจับเวลา'}
                   {!waitingForClickToStart && stage === 'flick' && `ยิงเป้าสุ่มขนาดเล็ก | โดน: ${flickHits} | แม่น: ${stats.flickAccuracyPct}%`}
