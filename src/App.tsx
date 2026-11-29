@@ -4,6 +4,7 @@ import { Header } from './components/Header';
 import { LiveMatchState, LiveMatchView } from './components/LiveMatchView';
 import { Crosshair, Eye } from 'lucide-react';
 import { CrosshairsView } from './components/CrosshairsView';
+import { QuickLineupsView } from './components/QuickLineupsView';
 import { SensFinderView } from './components/SensFinderView';
 import { VisualColorTestView } from './components/VisualColorTestView';
 import { TrainingHubView } from './components/TrainingHubView';
@@ -661,6 +662,12 @@ export default function App() {
             onChangeMatchState={(updater) => setLiveMatchState((prev) => updater(prev))}
             onResetMatch={() => setLiveMatchState(INITIAL_LIVE_MATCH())}
           />
+        </div>
+      )}
+
+      {activeView === 'lineups' && (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <QuickLineupsView maps={maps} agents={agents} />
         </div>
       )}
 

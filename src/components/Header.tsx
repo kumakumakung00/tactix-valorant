@@ -12,6 +12,7 @@ interface HeaderProps {
 const NAV_ITEMS: { id: AppView; label: string }[] = [
   { id: 'board', label: 'กระดานกลยุทธ์' },
   { id: 'livematch', label: 'แก้เกมเรียลไทม์ (Live Match)' },
+  { id: 'lineups', label: 'คลังสูตร Lineup (Quick Lineups)' },
   { id: 'training', label: 'ศูนย์ฝึกซ้อม (Training Hub)' },
   { id: 'crosshairs', label: 'โค้ดเป้าเล็ง (Crosshairs)' },
   { id: 'sensfinder', label: 'AI Sens & DPI Finder' },
@@ -25,7 +26,7 @@ export function Header({
   onToggleFullscreen,
 }: HeaderProps) {
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-6 border-b border-[#263145] bg-[#111620] px-5">
+    <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[#263145] bg-[#111620] px-4 lg:px-5">
       {/* Zone 1: Single text element wordmark */}
       <button
         type="button"
@@ -36,7 +37,7 @@ export function Header({
       </button>
 
       {/* Zone 2: Concise single-line nav links */}
-      <nav aria-label="เมนูหลัก" className="no-scrollbar flex items-center gap-6 overflow-x-auto">
+      <nav aria-label="เมนูหลัก" className="no-scrollbar flex items-center gap-3.5 lg:gap-4 xl:gap-5 overflow-x-auto">
         {NAV_ITEMS.map((item) => {
           const isActive = activeView === item.id || (item.id === 'training' && activeView === 'progress');
           return (
@@ -45,7 +46,7 @@ export function Header({
               type="button"
               onClick={() => onViewChange(item.id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`relative py-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4655] ${
+              className={`relative py-4 text-xs xl:text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4655] ${
                 isActive ? 'text-[#F1F5F9]' : 'text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >

@@ -721,6 +721,284 @@ async function createApp() {
     }
   });
 
+  // ==================== OPEN LINEUPS FEED (/api/lineups-feed) ====================
+  const OPEN_LINEUPS_API_URL =
+    'https://uh5it8zn19.execute-api.us-east-1.amazonaws.com/development';
+
+  const LINEUP_MAP_ID_BY_NUM: Record<number, string> = {
+    1: 'ascent',
+    2: 'bind',
+    3: 'breeze',
+    4: 'haven',
+    5: 'icebox',
+    6: 'split',
+    7: 'fracture',
+    8: 'pearl',
+    9: 'lotus',
+    10: 'sunset',
+    11: 'abyss',
+  };
+
+  const LINEUP_AGENT_ID_BY_NUM: Record<number, string> = {
+    2: 'breach',
+    3: 'brimstone',
+    4: 'cypher',
+    6: 'killjoy',
+    11: 'sage',
+    13: 'sova',
+    14: 'viper',
+    16: 'kayo',
+    18: 'fade',
+    20: 'gekko',
+  };
+
+  const LINEUP_ABILITY_BY_AGENT: Record<number, Record<number, string>> = {
+    2: { 1: 'Aftershock' },
+    3: { 1: 'Incendiary' },
+    4: { 1: 'Trapwire', 2: 'Cyber Cage', 3: 'Spycam' },
+    6: { 1: 'Nanoswarm' },
+    11: { 1: 'Barrier Orb', 2: 'Slow Orb' },
+    13: { 1: 'Recon Bolt', 2: 'Shock Dart' },
+    14: { 1: 'Snake Bite', 2: 'Poison Cloud' },
+    16: { 1: 'FRAG/ment', 2: 'ZERO/point', 3: 'FLASH/drive' },
+    18: { 1: 'Haunt', 2: 'Seize' },
+    20: { 1: 'Mosh Pit', 2: 'Wingman', 3: 'Dizzy' },
+  };
+
+  const LINEUP_TAG_NAME_BY_NUM: Record<number, string> = {
+    1: 'Attacking',
+    2: 'Defending',
+    3: 'Post Plant',
+    4: 'Retake',
+    5: 'A Site',
+    6: 'B Site',
+    7: 'C Site',
+    8: 'Mid',
+    9: 'Easy',
+    10: 'Medium',
+    11: 'Hard',
+    12: 'Crosshair Lineup',
+    13: 'UI Lineup',
+    14: 'Double Shock Dart',
+    15: 'Single Shock Dart',
+    16: 'Fake',
+  };
+
+  interface RawOpenLineupRecord {
+    id?: string | number;
+    name?: string;
+    description?: string;
+    startX?: number;
+    startY?: number;
+    x?: number;
+    y?: number;
+    images?: unknown[];
+    video?: string;
+    mapId?: number;
+    agent?: number;
+    ability?: number;
+    tags?: unknown[];
+  }
+
+  interface NormalizedLineupsCache {
+    fetchedAt: number;
+    items: unknown[];
+  }
+
+  let cachedLineupsFeed: NormalizedLineupsCache | null = null;
+  const LINEUPS_CACHE_TTL_MS = 30 * 60 * 1000;
+
+  function cleanCoord(val: unknown, fallback: number): number {
+    const n = typeof val === 'number' ? val : Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    const pct = n > 100 ? n / 10 : n;
+    return Math.max(4, Math.min(96, Number(pct.toFixed(1))));
+  }
+
+  function deriveOpenLineupSite(name: string, tags: number[]): string {
+    const lower = name.toLowerCase();
+    const prefix = tags.includes(5)
+      ? 'A'
+      : tags.includes(6)
+      ? 'B'
+      : tags.includes(7)
+      ? 'C'
+      : tags.includes(8)
+      ? 'Mid'
+      : '';
+    const subMatch = lower.match(
+      /\b(default|dice|generator|gen|heaven|hell|main|long|short|yellow|back|green|lamps|tree|garden|elbow|market|window|cubby|rubble|mound|garage|tube|pipes)\b/
+    );
+    if (prefix && subMatch) {
+      const word = subMatch[1].charAt(0).toUpperCase() + subMatch[1].slice(1);
+      return `${prefix} ${word === 'Gen' ? 'Generator' : word}`;
+    }
+    if (tags.includes(5)) return 'A Site';
+    if (tags.includes(6)) return 'B Site';
+    if (tags.includes(7)) return 'C Site';
+    if (tags.includes(8)) return 'Mid';
+    if (/\ba\b/i.test(lower)) return 'A Site';
+    if (/\bb\b/i.test(lower)) return 'B Site';
+    if (/\bc\b/i.test(lower)) return 'C Site';
+    return 'Site Utility';
+  }
+
+  app.get('/api/lineups-feed', async (_req, res) => {
+    try {
+      if (
+        cachedLineupsFeed &&
+        Date.now() - cachedLineupsFeed.fetchedAt < LINEUPS_CACHE_TTL_MS &&
+        cachedLineupsFeed.items.length > 0
+      ) {
+        return res.json({
+          items: cachedLineupsFeed.items,
+          count: cachedLineupsFeed.items.length,
+          fetchedAt: cachedLineupsFeed.fetchedAt,
+          cached: true,
+        });
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8500);
+      const upstream = await fetch(OPEN_LINEUPS_API_URL, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      clearTimeout(timer);
+
+      if (!upstream.ok) {
+        throw new Error(`Upstream HTTP ${upstream.status}`);
+      }
+
+      const rawData = (await upstream.json()) as unknown;
+      if (!Array.isArray(rawData)) {
+        throw new Error('Unexpected upstream payload');
+      }
+
+      const normalized: unknown[] = [];
+
+      for (const entry of rawData as RawOpenLineupRecord[]) {
+        const mapId = typeof entry.mapId === 'number' ? LINEUP_MAP_ID_BY_NUM[entry.mapId] : undefined;
+        const agentId =
+          typeof entry.agent === 'number' ? LINEUP_AGENT_ID_BY_NUM[entry.agent] : undefined;
+        if (!mapId || !agentId) continue;
+
+        const tags = Array.isArray(entry.tags)
+          ? entry.tags.map((t) => Number(t)).filter((n) => Number.isFinite(n))
+          : [];
+        const nameStr = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : 'Lineup';
+        const descStr =
+          typeof entry.description === 'string' && entry.description.trim()
+            ? entry.description.trim()
+            : '';
+
+        const abilityMap = typeof entry.agent === 'number' ? LINEUP_ABILITY_BY_AGENT[entry.agent] : undefined;
+        const abilityName =
+          (typeof entry.ability === 'number' && abilityMap?.[entry.ability]) || 'Utility';
+
+        const isDefense =
+          tags.includes(2) ||
+          tags.includes(4) ||
+          /\b(retake|defend|defense|delay)\b/i.test(nameStr);
+        const side = isDefense ? 'defense' : 'attack';
+        const category = isDefense
+          ? tags.includes(4) || /\bretake\b/i.test(nameStr)
+            ? 'retake'
+            : 'delay'
+          : tags.includes(3) || /\bpost.?plant\b/i.test(nameStr)
+          ? 'post-plant'
+          : 'execute';
+
+        const purpose =
+          category === 'post-plant'
+            ? 'Post-Plant'
+            : category === 'execute'
+            ? 'Execute'
+            : category === 'retake'
+            ? 'Retake'
+            : 'Delay';
+
+        const imgs = Array.isArray(entry.images)
+          ? entry.images.filter((im): im is string => typeof im === 'string' && im.startsWith('http'))
+          : [];
+
+        const rawVideo = typeof entry.video === 'string' ? entry.video.trim() : '';
+        const videoId = /^[a-zA-Z0-9_-]{6,20}$/.test(rawVideo) ? rawVideo : undefined;
+        const targetSite = deriveOpenLineupSite(nameStr, tags);
+
+        const tagLabels = tags
+          .map((t) => LINEUP_TAG_NAME_BY_NUM[t])
+          .filter((v): v is string => Boolean(v));
+
+        const hudCue = tags.includes(13)
+          ? 'เล็งเทียบขอบ HUD / UI ไอคอนสกิลในเกม (UI Lineup)'
+          : tags.includes(12)
+          ? 'วางจุด Crosshair ตรงจุดอ้างอิงตามภาพ/คลิป (Crosshair Lineup)'
+          : undefined;
+
+        const throwMethod = tags.includes(14)
+          ? 'Double Shock Dart · ดูจังหวะชาร์จในคลิป'
+          : tags.includes(15)
+          ? 'Single Dart · ดูแรงชาร์จและเด้งในคลิป'
+          : descStr && descStr.length <= 75
+          ? descStr
+          : 'ดูจังหวะปล่อยสกิลในคลิป/ภาพจุดเล็ง';
+
+        normalized.push({
+          id: `opendb-${String(entry.id ?? normalized.length)}`,
+          mapId,
+          agentId,
+          abilityName,
+          side,
+          category,
+          purpose,
+          targetSite,
+          standingLabel: `จุดยืน: ${nameStr} (ดูภาพจุดยืนจริง + พิกัดฟ้าบนแผนที่)`,
+          aimLabel: nameStr,
+          aimDetail: descStr || `${abilityName} · ${nameStr} (${purpose})`,
+          hudCue,
+          throwMethod,
+          summaryLine: `${nameStr} · ${descStr || `${abilityName} (${purpose})`}`,
+          standX: cleanCoord(entry.startX, 50),
+          standY: cleanCoord(entry.startY, 70),
+          landX: cleanCoord(entry.x, 50),
+          landY: cleanCoord(entry.y, 25),
+          standingImageUrl: imgs[0],
+          aimImageUrl: imgs[1],
+          landingImageUrl: imgs[2],
+          youtubeVideoId: videoId,
+          youtubeUrl: videoId ? `https://www.youtube.com/watch?v=${videoId}` : undefined,
+          tags: tagLabels,
+          source: 'open-db',
+          isCustom: false,
+        });
+      }
+
+      cachedLineupsFeed = {
+        fetchedAt: Date.now(),
+        items: normalized,
+      };
+
+      return res.json({
+        items: normalized,
+        count: normalized.length,
+        fetchedAt: cachedLineupsFeed.fetchedAt,
+        cached: false,
+      });
+    } catch (err) {
+      console.warn('[/api/lineups-feed] fallback due to upstream error:', err);
+      if (cachedLineupsFeed && cachedLineupsFeed.items.length > 0) {
+        return res.json({
+          items: cachedLineupsFeed.items,
+          count: cachedLineupsFeed.items.length,
+          fetchedAt: cachedLineupsFeed.fetchedAt,
+          cached: true,
+        });
+      }
+      return res.json({ items: [], count: 0, fallback: true });
+    }
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

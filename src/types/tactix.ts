@@ -18,7 +18,48 @@ export type LiveMatchProblemId =
   | 'def_postplant_lose'
   | 'def_man_down';
 
-export type AppView = 'board' | 'livematch' | 'training' | 'progress' | 'crosshairs' | 'sensfinder';
+export type AppView =
+  | 'board'
+  | 'livematch'
+  | 'training'
+  | 'progress'
+  | 'crosshairs'
+  | 'sensfinder'
+  | 'lineups';
+
+export type LineupRoleCategory = 'execute' | 'post-plant' | 'delay' | 'retake';
+
+export interface QuickLineupItem {
+  id: string;
+  mapId: string;
+  agentId: string;
+  abilityName: string;
+  side: Side;
+  category: LineupRoleCategory;
+  purpose: string; // e.g. 'Post-Plant', 'Execute', 'Retake', 'Delay'
+  targetSite: string; // e.g. 'A Default', 'A Dice', 'B Default', 'B Main'
+  standingLabel: string; // e.g. 'ยืนชิดมุมกล่องหน้า A Lobby'
+  aimLabel: string; // e.g. 'เล็งมุมขวาบนของป้ายไฟนีออน'
+  aimDetail?: string; // Detailed landmark + HUD alignment cue in real game
+  hudCue?: string; // e.g. 'เอาเส้นขีด UI ของสกิลไปทาบกับมุมหลังคา'
+  throwMethod: string; // e.g. 'ชาร์จ 2 ขีด · 1 เด้ง'
+  summaryLine: string; // 1-line quick instruction
+  flightSec?: string;
+  standX: number; // 0-100 minimap coord
+  standY: number; // 0-100 minimap coord
+  landX: number; // 0-100 minimap coord
+  landY: number; // 0-100 minimap coord
+  standingImageUrl?: string;
+  aimImageUrl?: string;
+  landingImageUrl?: string;
+  youtubeUrl?: string;
+  youtubeVideoId?: string;
+  youtubeStartSec?: number;
+  tags?: string[];
+  source?: 'open-db' | 'vct-preset' | 'custom';
+  isCustom?: boolean;
+  createdAt?: number;
+}
 
 export interface PendingAbilityPlace {
   agentId: string;
