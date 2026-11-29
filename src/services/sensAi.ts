@@ -75,7 +75,6 @@ export interface SensAiResult {
 }
 
 const SENS_TIMEOUT_MS = 20_000;
-const GEMINI_MODEL = 'gemini-3.8-flash';
 
 export function calcEdpi(dpi: number, sens: number): number {
   return Math.round(dpi * sens * 100) / 100;
@@ -306,33 +305,16 @@ function parseSensResponse(rawText: string, fallback: SensAiResult): SensAiResul
 export async function requestSensAnalysis(input: SensTestStats): Promise<SensAiResult> {
   const fallback = generateAlgorithmicAnalysis(input);
 
-  const apiKey =
-    import.meta.env.VITE_GEMINI_API_KEY ||
-    (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined);
-
-  if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length === 0) {
-    return fallback;
-  }
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
-    apiKey.trim()
-  )}`;
-
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), SENS_TIMEOUT_MS);
 
   try {
-    const res = await fetch(endpoint, {
+    const res = await fetch('/api/sens-analysis', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
-        contents: [{ parts: [{ text: buildPrompt(input) }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.35,
-          maxOutputTokens: 600,
-        },
+        prompt: buildPrompt(input),
       }),
     });
 
@@ -340,11 +322,8 @@ export async function requestSensAnalysis(input: SensTestStats): Promise<SensAiR
       return fallback;
     }
 
-    const payload = (await res.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-    };
-    const rawText =
-      payload.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    const payload = (await res.json()) as { rawText?: string };
+    const rawText = payload.rawText ?? '';
     if (!rawText.trim()) {
       return fallback;
     }

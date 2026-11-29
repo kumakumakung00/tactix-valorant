@@ -37,6 +37,7 @@ const INITIAL_LIVE_MATCH = (): LiveMatchState => ({
   mapId: 'ascent',
   side: 'attack',
   economy: 'pistol',
+  momentum: 'tied',
   ourTeam: EMPTY_TEAM(),
   enemyTeam: EMPTY_TEAM(),
   problemId: null,

@@ -419,6 +419,47 @@ async function createApp() {
     }
   });
 
+  app.post('/api/sens-analysis', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        prompt?: string;
+      };
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) {
+        return res.status(400).json({ error: 'Missing prompt' });
+      }
+
+      const ai = getAiClient();
+      const response = await callGeminiWithRetry(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        return res.status(502).json({ error: 'Empty AI response' });
+      }
+      return res.json({ rawText });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      if (message === 'MISSING_API_KEY') {
+        return res.status(503).json({ error: 'GEMINI_API_KEY is not configured' });
+      }
+      console.error('[/api/sens-analysis] error:', err);
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: message,
+      });
+    }
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

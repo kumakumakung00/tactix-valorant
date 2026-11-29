@@ -2,39 +2,40 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
-  Bomb,
+  Check,
   ChevronDown,
+  Clock,
   Coins,
   Compass,
+  Copy,
   Crosshair,
   Eye,
-  Flame,
   Loader2,
-  MapPin,
+  Mic,
+  Pause,
+  Play,
   Plus,
-  Radar,
   RotateCcw,
   RotateCw,
   Search,
   Send,
   Shield,
-  Sparkles,
   Swords,
+  Target,
   Trash2,
+  TrendingDown,
+  TrendingUp,
   Users,
-  Wind,
   X,
+  Zap,
 } from 'lucide-react';
 import { ROLES_ORDER, ROLE_META } from '../data/valorantFallback';
 import { useMapOrientation, ROTATION_TRANSITION } from '../hooks/useMapOrientation';
 import {
   Agent,
   AgentRole,
-  BoardElements,
-  BoardMarker,
   LiveMatchEconomy,
   LiveMatchProblemId,
-  RouteStroke,
   Side,
   ValorantMap,
 } from '../types/tactix';
@@ -43,8 +44,12 @@ import {
   buildEnemyCounterWarnings,
 } from '../utils/liveMatchEngine';
 import {
-  AiAgentOrder,
-  AiCoachResponse,
+  MOMENTUM_META,
+  MapZoneMarker,
+  MatchMomentum,
+  MidRoundPivotId,
+  QuickCounterStratResponse,
+  buildMidRoundPivots,
   requestLiveCoachAdvice,
 } from '../services/liveCoachAi';
 import { AgentAvatar } from './AgentAvatar';
@@ -53,6 +58,7 @@ export interface LiveMatchState {
   mapId: string;
   side: Side;
   economy: LiveMatchEconomy;
+  momentum?: MatchMomentum;
   ourTeam: (string | null)[];
   enemyTeam: (string | null)[];
   problemId?: LiveMatchProblemId | null;
@@ -70,28 +76,30 @@ interface LiveMatchViewProps {
   onResetMatch: () => void;
 }
 
-const QUICK_TAGS_BY_SIDE: Record<Side, string[]> = {
+const CORE_ENEMY_BEHAVIOR_TAGS = [
+  'ศัตรูชอบดันสวน',
+  'ศัตรูชอบซ้อนไซท์',
+  'ศัตรูเน้นรีเทค',
+];
+
+const EXTRA_TAGS_BY_SIDE: Record<Side, string[]> = {
   attack: [
     'ศัตรูมี Op',
-    'โดนบุกเร็ว / ดันสวน',
-    'โดนตุ๋ยหลัง',
-    'ติดกับดัก Cypher/KJ',
-    'เข้าไซท์ไม่ได้',
-    'รีเทคไม่ทัน',
-    'ศัตรู Eco / Force',
-    'เสียคนต้นรอบ',
+    'ศัตรูชอบตุ๋ยหลัง',
+    'ศัตรูวางกับดักหนา',
+    'เสียพื้นที่ Mid',
+    'แพ้จำนวนคน 4v5',
   ],
   defense: [
-    'โดนบุกเร็ว 5 คน',
-    'ศัตรูชอบ Fake',
-    'เสียพื้นที่ Mid',
-    'แพ้ Post-Plant',
+    'ศัตรูชอบโถม 5 คน',
+    'ศัตรูชอบหลอก Fake',
+    'ศัตรูยึด Mid ตลอด',
     'ศัตรูมี Op',
-    'โดนตุ๋ยหลัง',
-    'ต้อง Retake',
-    'คนน้อยกว่า 4v5',
+    'แพ้จำนวนคน 4v5',
   ],
 };
+
+const BUY_PHASE_DURATION_SEC = 30;
 
 function updateSlot(
   team: (string | null)[],
@@ -102,21 +110,6 @@ function updateSlot(
   const next = team.map((id) => (agentId !== null && id === agentId ? null : id));
   next[slotIndex] = agentId;
   return next;
-}
-
-function getToneColor(tone: AiAgentOrder['roleTone']): string {
-  switch (tone) {
-    case 'attack':
-      return '#FF4655';
-    case 'defense':
-      return '#22D3EE';
-    case 'lurk':
-      return '#FBBF24';
-    case 'warning':
-      return '#FB923C';
-    default:
-      return '#34D399';
-  }
 }
 
 export function LiveMatchView({
@@ -137,10 +130,16 @@ export function LiveMatchView({
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerRole, setPickerRole] = useState<AgentRole | 'all'>('all');
 
-  const [coachPlan, setCoachPlan] = useState<AiCoachResponse | null>(null);
+  const [coachPlan, setCoachPlan] = useState<QuickCounterStratResponse | null>(null);
   const [coachLoading, setCoachLoading] = useState(false);
   const [coachError, setCoachError] = useState<string | null>(null);
-  const [focusedSlot, setFocusedSlot] = useState<number | null>(null);
+  const [activePivotId, setActivePivotId] = useState<MidRoundPivotId | null>(null);
+  const [activeZoneId, setActiveZoneId] = useState<string | null>(null);
+  const [copiedVoice, setCopiedVoice] = useState(false);
+
+  // 30-second Buy Phase countdown simulator
+  const [buySecondsLeft, setBuySecondsLeft] = useState<number>(BUY_PHASE_DURATION_SEC);
+  const [timerRunning, setTimerRunning] = useState<boolean>(false);
 
   const mapMenuRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -148,6 +147,9 @@ export function LiveMatchView({
     width: 0,
     height: 0,
   });
+
+  const momentum: MatchMomentum = matchState.momentum ?? 'tied';
+  const momentumInfo = MOMENTUM_META[momentum];
 
   const activeMap = useMemo(
     () => maps.find((m) => m.id === matchState.mapId) ?? maps[0],
@@ -175,6 +177,20 @@ export function LiveMatchView({
   useEffect(() => {
     setImgFailed(false);
   }, [activeMap.id, activeMap.displayIcon]);
+
+  useEffect(() => {
+    if (!timerRunning) return;
+    const id = window.setInterval(() => {
+      setBuySecondsLeft((prev) => {
+        if (prev <= 1) {
+          setTimerRunning(false);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [timerRunning]);
 
   useEffect(() => {
     if (!mapMenuOpen) return;
@@ -224,57 +240,25 @@ export function LiveMatchView({
     });
   }, [agents, pickerRole, pickerSearch]);
 
-  const boardElements = useMemo<BoardElements>(() => {
-    if (!coachPlan) return { strokes: [], markers: [] };
-
-    const markers: BoardMarker[] = [];
-    const strokes: RouteStroke[] = [];
-
-    coachPlan.agentOrders.forEach((order, idx) => {
-      const slotIdx = Math.max(0, Math.min(4, (order.slot || idx + 1) - 1));
-      const resolvedAgentId = order.agentId ?? matchState.ourTeam[slotIdx] ?? undefined;
-      markers.push({
-        id: `ai-pos-${slotIdx}-${idx}`,
-        kind: 'position',
-        x: order.x,
-        y: order.y,
-        slotNumber: order.slot || idx + 1,
-        agentId: resolvedAgentId,
-        team: 'our',
-        label: `${order.agentName} · ${order.callout}`,
-        roleTone: order.roleTone,
-      });
-
-      if (
-        typeof order.moveToX === 'number' &&
-        typeof order.moveToY === 'number' &&
-        Math.hypot(order.moveToX - order.x, order.moveToY - order.y) >= 3
-      ) {
-        strokes.push({
-          id: `ai-route-${slotIdx}-${idx}`,
-          kind: 'route',
-          points: [
-            { x: order.x, y: order.y },
-            { x: order.moveToX, y: order.moveToY },
-          ],
-          color: getToneColor(order.roleTone),
-          dashed: true,
-        });
-      }
+  const livePivots = useMemo(() => {
+    if (coachPlan?.pivots?.length) return coachPlan.pivots;
+    const targetSite = activeMap.sites[0] ? `${activeMap.sites[0]} Site` : 'A Site';
+    const altSite = activeMap.sites[1] ? `${activeMap.sites[1]} Site` : 'B Site';
+    const midSpot =
+      activeMap.callouts.find((c) => c.group.toLowerCase().includes('mid'))?.key ?? 'Mid';
+    return buildMidRoundPivots({
+      side: matchState.side,
+      momentum,
+      targetSite,
+      altSite,
+      midSpot,
     });
+  }, [coachPlan, activeMap.sites, activeMap.callouts, matchState.side, momentum]);
 
-    coachPlan.utilityPlacements.forEach((u, idx) => {
-      markers.push({
-        id: `ai-util-${idx}`,
-        kind: u.kind,
-        x: u.x,
-        y: u.y,
-        label: u.label,
-      });
-    });
-
-    return { strokes, markers };
-  }, [coachPlan, matchState.ourTeam]);
+  const activePivot = useMemo(
+    () => livePivots.find((p) => p.id === activePivotId) ?? null,
+    [livePivots, activePivotId]
+  );
 
   const squareSize =
     stageSize.width > 0 && stageSize.height > 0
@@ -319,6 +303,10 @@ export function LiveMatchView({
   const handleHalftimeSwap = () => {
     setCoachPlan(null);
     setCoachError(null);
+    setActivePivotId(null);
+    setActiveZoneId(null);
+    setBuySecondsLeft(BUY_PHASE_DURATION_SEC);
+    setTimerRunning(false);
     onChangeMatchState((prev) => ({
       ...prev,
       side: prev.side === 'attack' ? 'defense' : 'attack',
@@ -340,13 +328,13 @@ export function LiveMatchView({
   const handleAskCoach = async () => {
     if (coachLoading) return;
     if (!situationText.trim() && selectedTags.length === 0) {
-      setCoachError('กรุณาเลือก Tag ด่วน หรือพิมพ์สถานการณ์สั้นๆ ก่อนขอคำสั่ง');
+      setCoachError('กรุณาเลือกพฤติกรรมศัตรู หรือพิมพ์สถานการณ์สั้นๆ ก่อนวิเคราะห์');
       return;
     }
 
     setCoachLoading(true);
     setCoachError(null);
-    setFocusedSlot(null);
+    setActiveZoneId(null);
 
     try {
       const ourTeamPayload = matchState.ourTeam
@@ -383,6 +371,7 @@ export function LiveMatchView({
         sites: activeMap.sites,
         side: matchState.side,
         economy: `${activeEconomyMeta.label} (${activeEconomyMeta.th})`,
+        momentum,
         ourTeam: ourTeamPayload,
         enemyTeam: enemyTeamPayload,
         callouts: calloutsPayload,
@@ -391,19 +380,50 @@ export function LiveMatchView({
       });
 
       setCoachPlan(result);
+      setBuySecondsLeft(BUY_PHASE_DURATION_SEC);
+      setTimerRunning(true);
     } catch (err) {
       setCoachError(
-        err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อ AI Coach ได้ในขณะนี้'
+        err instanceof Error ? err.message : 'ไม่สามารถวิเคราะห์แผนแก้เกมได้ในขณะนี้'
       );
     } finally {
       setCoachLoading(false);
     }
   };
 
-  let smokeNumber = 0;
+  const handleCopyVoiceScript = async () => {
+    if (!coachPlan?.iglVoiceCallout) return;
+    try {
+      await navigator.clipboard.writeText(coachPlan.iglVoiceCallout);
+      setCopiedVoice(true);
+      window.setTimeout(() => setCopiedVoice(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+
   const canCopyBoardTeam = boardOurTeam.some(Boolean);
-  const quickTags = QUICK_TAGS_BY_SIDE[matchState.side];
+  const allBehaviorTags = [...CORE_ENEMY_BEHAVIOR_TAGS, ...EXTRA_TAGS_BY_SIDE[matchState.side]];
   const ourPickedCount = matchState.ourTeam.filter(Boolean).length;
+  const zones: MapZoneMarker[] = coachPlan?.zones ?? [];
+
+  const timerColorClass =
+    buySecondsLeft === 0
+      ? 'text-[#FF4655]'
+      : buySecondsLeft <= 8
+      ? 'text-[#FF4655]'
+      : buySecondsLeft <= 15
+      ? 'text-[#FBBF24]'
+      : 'text-[#34D399]';
+
+  const timerBarColor =
+    buySecondsLeft <= 8
+      ? 'bg-[#FF4655]'
+      : buySecondsLeft <= 15
+      ? 'bg-[#FBBF24]'
+      : 'bg-[#34D399]';
+
+  const timerProgressPct = Math.round((buySecondsLeft / BUY_PHASE_DURATION_SEC) * 100);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#0B0E14] text-[#F1F5F9]">
@@ -415,13 +435,13 @@ export function LiveMatchView({
             <button
               type="button"
               onClick={() => setMapMenuOpen((o) => !o)}
-              className="clip-angle-sm flex items-center gap-2 border border-[#263145] bg-[#171E2B] px-3 py-1.5 text-left transition-colors hover:border-[#FF4655]"
+              className="clip-angle-sm flex items-center gap-2 border border-[#263145] bg-[#171E2B] px-3 py-1.5 text-left transition-colors hover:border-[#FF4655] whitespace-nowrap"
             >
               <span className="text-[11px] font-medium text-[#94A3B8]">แผนที่:</span>
-              <span className="font-display text-sm font-bold uppercase tracking-wider text-[#F1F5F9] whitespace-nowrap">
+              <span className="font-display text-sm font-bold uppercase tracking-wider text-[#F1F5F9]">
                 {activeMap.name}
               </span>
-              <span className="font-mono-tabular text-[11px] text-[#94A3B8] whitespace-nowrap">
+              <span className="font-mono-tabular text-[11px] text-[#94A3B8]">
                 {activeMap.sites.join('/')}
               </span>
               <ChevronDown className="h-4 w-4 text-[#94A3B8]" />
@@ -439,6 +459,7 @@ export function LiveMatchView({
                       type="button"
                       onClick={() => {
                         setCoachPlan(null);
+                        setActiveZoneId(null);
                         onChangeMatchState((prev) => ({ ...prev, mapId: m.id }));
                         setMapMenuOpen(false);
                       }}
@@ -465,6 +486,7 @@ export function LiveMatchView({
                           type="button"
                           onClick={() => {
                             setCoachPlan(null);
+                            setActiveZoneId(null);
                             onChangeMatchState((prev) => ({ ...prev, mapId: m.id }));
                             setMapMenuOpen(false);
                           }}
@@ -497,6 +519,8 @@ export function LiveMatchView({
               type="button"
               onClick={() => {
                 setCoachPlan(null);
+                setActivePivotId(null);
+                setActiveZoneId(null);
                 onChangeMatchState((prev) => ({
                   ...prev,
                   side: 'attack',
@@ -517,6 +541,8 @@ export function LiveMatchView({
               type="button"
               onClick={() => {
                 setCoachPlan(null);
+                setActivePivotId(null);
+                setActiveZoneId(null);
                 onChangeMatchState((prev) => ({
                   ...prev,
                   side: 'defense',
@@ -542,16 +568,20 @@ export function LiveMatchView({
             className="flex items-center gap-1.5 border border-[#FBBF24]/50 bg-[#FBBF24]/12 px-3 py-1.5 text-xs font-semibold text-[#FDE68A] transition-colors hover:bg-[#FBBF24]/22 whitespace-nowrap"
           >
             <ArrowLeftRight className="h-3.5 w-3.5 text-[#FBBF24]" />
-            สลับฝั่งครึ่งหลัง (Halftime)
+            สลับฝั่งครึ่งหลัง
           </button>
         </div>
 
-        {/* Prominent Red Reset Match Button */}
+        {/* Reset Match Button */}
         <button
           type="button"
           onClick={() => {
             setCoachPlan(null);
             setCoachError(null);
+            setActivePivotId(null);
+            setActiveZoneId(null);
+            setBuySecondsLeft(BUY_PHASE_DURATION_SEC);
+            setTimerRunning(false);
             onResetMatch();
           }}
           className="clip-angle-sm flex items-center gap-1.5 bg-[#FF4655] px-4 py-1.5 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#DC2626] whitespace-nowrap shrink-0"
@@ -561,12 +591,62 @@ export function LiveMatchView({
         </button>
       </div>
 
-      {/* Main 3-Column Live Match Workspace */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[268px_330px_minmax(0,1fr)] lg:overflow-hidden xl:grid-cols-[284px_360px_minmax(0,1fr)]">
-        {/* Column 1: Left (Economy + Our Team 5 + Enemy Team 5) */}
+      {/* Main 3-Column Quick Counter-Strat & IGL Assistant Workspace */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[268px_350px_minmax(0,1fr)] lg:overflow-hidden xl:grid-cols-[284px_376px_minmax(0,1fr)]">
+        {/* Column 1: Left (Match Momentum + Economy + Teams) */}
         <aside className="scrollbar-thin flex min-h-0 flex-col gap-4 border-b border-[#263145] bg-[#111620] p-4 lg:overflow-y-auto lg:border-b-0 lg:border-r">
-          {/* Economy Selector */}
+          {/* Match Momentum Selector */}
           <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#F1F5F9]">
+                <TrendingUp className="h-3.5 w-3.5 text-[#22D3EE]" />
+                โมเมนตัมเกม
+              </h2>
+              <span className={`text-[11px] font-medium ${momentumInfo.colorClass}`}>
+                {momentumInfo.label}
+              </span>
+            </div>
+
+            <div
+              className="grid grid-cols-3 gap-1"
+              role="group"
+              aria-label="เลือกโมเมนตัมเกม"
+            >
+              {(['leading', 'tied', 'trailing'] as MatchMomentum[]).map((mKey) => {
+                const meta = MOMENTUM_META[mKey];
+                const active = momentum === mKey;
+                return (
+                  <button
+                    key={mKey}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      onChangeMatchState((prev) => ({ ...prev, momentum: mKey }));
+                    }}
+                    className={`flex items-center justify-center gap-1 border py-1.5 px-2 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      active
+                        ? meta.activeBgClass
+                        : 'border-[#263145] bg-[#171E2B] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    {mKey === 'leading' && <TrendingUp className="h-3 w-3 shrink-0" />}
+                    {mKey === 'trailing' && <TrendingDown className="h-3 w-3 shrink-0" />}
+                    <span>{meta.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="border border-[#263145] bg-[#171E2B]/80 px-2.5 py-2 text-[11px] leading-relaxed text-[#CBD5E1]">
+              <span className={`block font-semibold ${momentumInfo.colorClass}`}>
+                {momentumInfo.toneLabel}
+              </span>
+              {momentumInfo.description}
+            </p>
+          </section>
+
+          {/* Economy Selector */}
+          <section className="space-y-2 border-t border-[#263145] pt-3.5">
             <div className="flex items-center justify-between">
               <h2 className="flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#F1F5F9]">
                 <Coins className="h-3.5 w-3.5 text-[#FBBF24]" />
@@ -599,10 +679,6 @@ export function LiveMatchView({
                 );
               })}
             </div>
-
-            <p className="border border-[#263145] bg-[#171E2B]/80 px-2.5 py-2 text-[11px] leading-relaxed text-[#CBD5E1]">
-              {activeEconomyMeta.warning}
-            </p>
           </section>
 
           {/* Our Team 5 Slots */}
@@ -634,7 +710,7 @@ export function LiveMatchView({
                 return (
                   <div
                     key={`live-our-${idx}`}
-                    className="flex h-10 items-center gap-2 border border-[#263145] bg-[#171E2B] px-2"
+                    className="flex h-9 items-center gap-2 border border-[#263145] bg-[#171E2B] px-2"
                   >
                     <span className="w-3.5 font-mono-tabular text-[11px] text-[#64748B]">
                       {idx + 1}
@@ -693,11 +769,8 @@ export function LiveMatchView({
             <div className="flex items-center justify-between">
               <h2 className="flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#FF4655]">
                 <Crosshair className="h-3.5 w-3.5" />
-                ทีมศัตรู (5 ตัว)
+                ทีมศัตรู ({matchState.enemyTeam.filter(Boolean).length}/5)
               </h2>
-              <span className="font-mono-tabular text-[11px] text-[#94A3B8]">
-                {matchState.enemyTeam.filter(Boolean).length}/5
-              </span>
             </div>
 
             <div className="space-y-1.5">
@@ -706,7 +779,7 @@ export function LiveMatchView({
                 return (
                   <div
                     key={`live-enemy-${idx}`}
-                    className="flex h-10 items-center gap-2 border border-[#263145] bg-[#171E2B] px-2"
+                    className="flex h-9 items-center gap-2 border border-[#263145] bg-[#171E2B] px-2"
                   >
                     <span className="w-3.5 font-mono-tabular text-[11px] text-[#64748B]">
                       {idx + 1}
@@ -761,12 +834,12 @@ export function LiveMatchView({
           </section>
         </aside>
 
-        {/* Column 2: Center (AI Coach Live Consultation Input + Quick-Tap Tags) */}
+        {/* Column 2: Center (Quick Counter-Strat Input + Enemy Behavior Tags + Mid-Round Pivot) */}
         <section className="scrollbar-thin flex min-h-0 flex-col gap-4 border-b border-[#263145] bg-[#0B0E14] p-4 lg:overflow-y-auto lg:border-b-0 lg:border-r">
           <header className="space-y-1">
             <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-semibold uppercase tracking-wider text-[#22D3EE]">
-                AI Coach · ช่วง Buy Phase
+              <span className="font-semibold text-[#22D3EE]">
+                ผู้ช่วย IGL · ช่วง Buy Phase 30 วิ
               </span>
               <span
                 className={`font-display text-xs font-bold uppercase ${
@@ -777,27 +850,27 @@ export function LiveMatchView({
               </span>
             </div>
             <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
-              ปรึกษาแก้เกมสด
+              ระบบแก้เกมด่วน 30 วินาที
             </h2>
             <p className="text-xs leading-relaxed text-[#94A3B8]">
-              กด Tag ปัญหาด่วนหรือพิมพ์สถานการณ์สั้นๆ AI Coach จะสั่งแผนแยกตามตัวละครพร้อมปักหมุดพิกัดลงแผนที่ 2D ทันที
+              เลือกพฤติกรรมศัตรูที่เห็นในรอบที่ผ่านมา เพื่อรับแผนแก้ทาง 3 ข้อแบบอ่านจบใน 5 วิ พร้อมสคริปต์สั่งเพื่อนออกไมค์
             </p>
           </header>
 
-          {/* Context Summary Strip sent to AI */}
+          {/* Context Summary Line */}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border border-[#263145] bg-[#111620] px-3 py-2 text-[11px] text-[#CBD5E1]">
             <span>แผนที่: <strong className="text-[#F1F5F9]">{activeMap.name}</strong></span>
             <span className="text-[#475569]" aria-hidden="true">·</span>
-            <span>เงิน: <strong className="text-[#FBBF24]">{activeEconomyMeta.label}</strong></span>
+            <span>โมเมนตัม: <strong className={momentumInfo.colorClass}>{momentumInfo.label}</strong></span>
             <span className="text-[#475569]" aria-hidden="true">·</span>
-            <span>ทีมเรา: <strong className="font-mono-tabular text-[#22D3EE]">{ourPickedCount}/5</strong></span>
+            <span>เงิน: <strong className="text-[#FBBF24]">{activeEconomyMeta.label}</strong></span>
           </div>
 
-          {/* Quick-Tap Tags */}
+          {/* Enemy Behavior Tags */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-display text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
-                Tag กดด่วน ({selectedTags.length})
+                พฤติกรรมศัตรู ({selectedTags.length})
               </span>
               {selectedTags.length > 0 && (
                 <button
@@ -812,8 +885,9 @@ export function LiveMatchView({
               )}
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {quickTags.map((tag) => {
+              {allBehaviorTags.map((tag) => {
                 const active = selectedTags.includes(tag);
+                const isCore = CORE_ENEMY_BEHAVIOR_TAGS.includes(tag);
                 return (
                   <button
                     key={tag}
@@ -822,9 +896,9 @@ export function LiveMatchView({
                     onClick={() => handleToggleTag(tag)}
                     className={`border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                       active
-                        ? matchState.side === 'attack'
-                          ? 'border-[#FF4655] bg-[#FF4655]/18 text-[#F1F5F9]'
-                          : 'border-[#22D3EE] bg-[#22D3EE]/18 text-[#F1F5F9]'
+                        ? 'border-[#FF4655] bg-[#FF4655]/20 text-[#F1F5F9]'
+                        : isCore
+                        ? 'border-[#334155] bg-[#171E2B] text-[#F1F5F9] hover:border-[#FF4655]/70'
                         : 'border-[#263145] bg-[#111620] text-[#CBD5E1] hover:border-[#475569] hover:bg-[#171E2B]'
                     }`}
                   >
@@ -835,14 +909,14 @@ export function LiveMatchView({
             </div>
           </div>
 
-          {/* Short Situation Text Input */}
-          <div className="space-y-2">
+          {/* Short Situation Note */}
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label
                 htmlFor="live-coach-situation"
                 className="font-display text-xs font-semibold uppercase tracking-wider text-[#94A3B8]"
               >
-                เล่าสถานการณ์เพิ่มเติม (ไม่บังคับ)
+                ระบุอาการเพิ่มเติม (ไม่บังคับ)
               </label>
               {situationText.length > 0 && (
                 <button
@@ -858,7 +932,7 @@ export function LiveMatchView({
             </div>
             <textarea
               id="live-coach-situation"
-              rows={4}
+              rows={2}
               value={situationText}
               onChange={(e) =>
                 onChangeMatchState((prev) => ({ ...prev, situationText: e.target.value }))
@@ -869,34 +943,13 @@ export function LiveMatchView({
                   void handleAskCoach();
                 }
               }}
-              placeholder="พิมพ์สั้นๆ เช่น: Jett ศัตรูถือ Op ยืนดัก A Main ตลอด, Cypher วางสายที่ B ถ้าเดินเข้าโดนยิงสวน..."
-              className="w-full resize-none border border-[#263145] bg-[#111620] p-3 text-xs leading-relaxed text-[#F1F5F9] placeholder:text-[#64748B] focus:border-[#22D3EE] focus:outline-none"
+              placeholder="เช่น: ชอบดันสวน A Main 2 คนทุกต้นรอบ หรือ ซ้อน B 3 ตัวตลอด"
+              className="w-full resize-none border border-[#263145] bg-[#111620] p-2.5 text-xs leading-relaxed text-[#F1F5F9] placeholder:text-[#64748B] focus:border-[#22D3EE] focus:outline-none"
             />
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
-              <span>กด Ctrl+Enter เพื่อส่งทันที</span>
-              {ourPickedCount === 0 && (
-                canCopyBoardTeam ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChangeMatchState((prev) => ({
-                        ...prev,
-                        ourTeam: [...boardOurTeam],
-                      }))
-                    }
-                    className="font-semibold text-[#22D3EE] hover:underline whitespace-nowrap"
-                  >
-                    ดึงทีม 5 ตัวจากกระดานหลัก
-                  </button>
-                ) : (
-                  <span className="text-[#FBBF24]">แนะนำเลือกทีมเรา 5 ตัวด้านซ้าย</span>
-                )
-              )}
-            </div>
           </div>
 
           {/* Primary Submit CTA */}
-          <div className="space-y-2 pt-1">
+          <div className="space-y-2">
             <button
               type="button"
               disabled={coachLoading || (!situationText.trim() && selectedTags.length === 0)}
@@ -906,12 +959,12 @@ export function LiveMatchView({
               {coachLoading ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>AI Coach กำลังวิเคราะห์แผน...</span>
+                  <span>กำลังวิเคราะห์แก้เกมด่วน...</span>
                 </>
               ) : (
                 <>
                   <Send className="h-3.5 w-3.5" />
-                  <span>ขอคำสั่งแก้เกม (AI Coach)</span>
+                  <span>สร้างแผนแก้เกม 30 วิ (เริ่มนับถอยหลัง)</span>
                 </>
               )}
             </button>
@@ -922,39 +975,91 @@ export function LiveMatchView({
                 onClick={() => {
                   setCoachPlan(null);
                   setCoachError(null);
-                  setFocusedSlot(null);
+                  setActiveZoneId(null);
                 }}
-                className="flex w-full items-center justify-center gap-1.5 border border-[#263145] bg-[#111620] py-2 text-xs font-medium text-[#94A3B8] transition-colors hover:border-[#475569] hover:text-[#F1F5F9]"
+                className="flex w-full items-center justify-center gap-1.5 border border-[#263145] bg-[#111620] py-1.5 text-xs font-medium text-[#94A3B8] transition-colors hover:border-[#475569] hover:text-[#F1F5F9]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                ล้างแผน AI บนกระดาน
+                ล้างแผนปัจจุบัน
               </button>
             )}
           </div>
 
-          {/* Error Banner */}
           {coachError && (
             <div
               role="alert"
-              className="flex items-start gap-2 border border-[#FF4655]/60 bg-[#FF4655]/15 p-3 text-xs leading-relaxed text-[#FECDD3] break-words"
+              className="flex items-start gap-2 border border-[#FF4655]/60 bg-[#FF4655]/15 p-2.5 text-xs leading-relaxed text-[#FECDD3]"
             >
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#FF4655]" />
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="font-semibold text-[#FCA5A5]">ไม่สามารถเรียก AI Coach ได้</div>
-                <p className="break-words text-[11px] text-[#FECDD3]">{coachError}</p>
-              </div>
+              <span className="min-w-0 flex-1">{coachError}</span>
             </div>
           )}
+
+          {/* Mid-Round Pivot Emergency Buttons */}
+          <div className="space-y-2 border-t border-[#263145] pt-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#FBBF24]">
+                <Zap className="h-3.5 w-3.5" />
+                แผนฉุกเฉินกลางรอบ (Mid-Round Pivot)
+              </h3>
+              {activePivot && (
+                <button
+                  type="button"
+                  onClick={() => setActivePivotId(null)}
+                  className="text-[11px] text-[#64748B] hover:text-[#F1F5F9]"
+                >
+                  ซ่อน
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-[#94A3B8]">
+              กดเมื่อเกิดเหตุไม่คาดคิดกลางรอบ เพื่อรับคำสั่งสั้นๆ 1 บรรทัดสั่งหมุนหรือดึงจังหวะทันที
+            </p>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {livePivots.map((pivot) => {
+                const isSelected = activePivotId === pivot.id;
+                return (
+                  <button
+                    key={pivot.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() =>
+                      setActivePivotId((prev) => (prev === pivot.id ? null : pivot.id))
+                    }
+                    className={`border px-2.5 py-2 text-left text-xs font-semibold transition-colors ${
+                      isSelected
+                        ? 'border-[#FBBF24] bg-[#FBBF24]/20 text-[#FEF3C7]'
+                        : 'border-[#263145] bg-[#111620] text-[#E2E8F0] hover:border-[#FBBF24]/60 hover:bg-[#171E2B]'
+                    }`}
+                  >
+                    {pivot.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activePivot && (
+              <div
+                role="status"
+                className="border border-[#FBBF24]/60 bg-[#FBBF24]/12 px-3 py-2.5 text-xs font-semibold leading-snug text-[#FEF3C7]"
+              >
+                <span className="mr-1.5 text-[#FBBF24]">[สั่งกลางรอบ]</span>
+                {activePivot.command}
+              </div>
+            )}
+          </div>
         </section>
 
-        {/* Column 3: Right (2D Adjusted Map + Per-Agent AI Coach Orders + Enemy Warnings) */}
+        {/* Column 3: Right (2D Danger/Target Zone Map + 30s Timer + IGL Voice Callout + 5s 3-Part Brief) */}
         <section className="scrollbar-thin flex min-h-0 flex-col bg-[#0B0E14] lg:overflow-y-auto">
-          {/* 2D Map Preview with AI Updated Positions, Arrows & Utility */}
+          {/* 2D Map Preview: Danger Zone (Red) & Target Zone (Green) + 30s Buy Phase Simulator */}
           <div className="flex flex-col border-b border-[#263145] bg-[#111620]">
-            <div className="flex items-center justify-between border-b border-[#263145] px-4 py-2">
+            {/* Map Header + Buy Phase 30s Countdown Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263145] px-4 py-2">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="font-display text-xs font-bold uppercase tracking-wider text-[#F1F5F9] whitespace-nowrap">
-                  แผนที่แก้เกม 2D · {activeMap.name}
+                  โซนอันตราย &amp; ช่องโหว่ 2D · {activeMap.name}
                 </span>
                 {coachPlan && (
                   <span className="truncate text-xs font-semibold text-[#34D399]">
@@ -962,24 +1067,86 @@ export function LiveMatchView({
                   </span>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setShowCallouts((v) => !v)}
-                aria-pressed={showCallouts}
-                className={`flex shrink-0 items-center gap-1 border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  showCallouts
-                    ? 'border-[#22D3EE]/50 bg-[#22D3EE]/15 text-[#22D3EE]'
-                    : 'border-[#263145] bg-[#171E2B] text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                <Eye className="h-3.5 w-3.5" />
-                Callouts
-              </button>
+
+              <div className="flex items-center gap-2">
+                {/* 30-second Buy Phase Simulator */}
+                <div className="flex items-center gap-1.5 border border-[#263145] bg-[#0B0E14] px-2.5 py-1">
+                  <Clock className={`h-3.5 w-3.5 ${timerColorClass}`} />
+                  <span className="text-[11px] font-medium text-[#94A3B8] whitespace-nowrap">
+                    Buy Phase
+                  </span>
+                  <span
+                    className={`font-mono-tabular text-sm font-bold ${timerColorClass}`}
+                  >
+                    00:{String(buySecondsLeft).padStart(2, '0')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (buySecondsLeft === 0) {
+                        setBuySecondsLeft(BUY_PHASE_DURATION_SEC);
+                        setTimerRunning(true);
+                      } else {
+                        setTimerRunning((r) => !r);
+                      }
+                    }}
+                    aria-label={timerRunning ? 'หยุดตัวจับเวลา' : 'เริ่มนับ 30 วินาที'}
+                    className="ml-1 flex h-6 items-center gap-1 border border-[#263145] bg-[#171E2B] px-2 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#22D3EE]"
+                  >
+                    {timerRunning ? (
+                      <>
+                        <Pause className="h-3 w-3" />
+                        <span>หยุด</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3 w-3" />
+                        <span>{buySecondsLeft === 0 ? 'เริ่มใหม่' : 'เริ่ม'}</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTimerRunning(false);
+                      setBuySecondsLeft(BUY_PHASE_DURATION_SEC);
+                    }}
+                    aria-label="รีเซ็ตเวลา 30 วินาที"
+                    className="flex h-6 items-center border border-[#263145] bg-[#171E2B] px-1.5 text-[11px] text-[#94A3B8] hover:text-white"
+                    title="รีเซ็ต 30 วิ"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowCallouts((v) => !v)}
+                  aria-pressed={showCallouts}
+                  className={`flex shrink-0 items-center gap-1 border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    showCallouts
+                      ? 'border-[#22D3EE]/50 bg-[#22D3EE]/15 text-[#22D3EE]'
+                      : 'border-[#263145] bg-[#171E2B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Callouts
+                </button>
+              </div>
             </div>
 
+            {/* Thin Buy Phase Progress Track */}
+            <div className="h-1 w-full bg-[#0B0E14]">
+              <div
+                className={`h-full transition-all duration-300 ${timerBarColor}`}
+                style={{ width: `${timerProgressPct}%` }}
+              />
+            </div>
+
+            {/* Map Stage */}
             <div
               ref={stageRef}
-              className="relative flex h-[310px] items-center justify-center overflow-hidden bg-[#0B0E14] sm:h-[360px]"
+              className="relative flex h-[280px] items-center justify-center overflow-hidden bg-[#0B0E14] sm:h-[320px]"
             >
               {activeMap.splash && (
                 <img
@@ -1065,12 +1232,18 @@ export function LiveMatchView({
                     </svg>
                   )}
 
-                  {/* SVG Callouts + Tactical Arrows + Smokes */}
+                  {/* SVG Layer: Callouts + Danger Zones (Red) + Target Zones (Green) ONLY — No Route Lines */}
                   <svg viewBox="0 0 100 100" className="pointer-events-none absolute inset-0 h-full w-full">
                     <defs>
-                      <radialGradient id="lm-smoke-grad">
-                        <stop offset="0%" stopColor="#A855F7" stopOpacity="0.65" />
-                        <stop offset="100%" stopColor="#A855F7" stopOpacity="0.22" />
+                      <radialGradient id="lm-danger-grad">
+                        <stop offset="0%" stopColor="#FF4655" stopOpacity="0.52" />
+                        <stop offset="70%" stopColor="#FF4655" stopOpacity="0.24" />
+                        <stop offset="100%" stopColor="#FF4655" stopOpacity="0.02" />
+                      </radialGradient>
+                      <radialGradient id="lm-target-grad">
+                        <stop offset="0%" stopColor="#34D399" stopOpacity="0.52" />
+                        <stop offset="70%" stopColor="#34D399" stopOpacity="0.22" />
+                        <stop offset="100%" stopColor="#34D399" stopOpacity="0.02" />
                       </radialGradient>
                     </defs>
 
@@ -1082,8 +1255,9 @@ export function LiveMatchView({
                           y={sl.y}
                           textAnchor="middle"
                           dominantBaseline="middle"
-                          fill="#FF4655"
-                          fontSize="4.6"
+                          fill="#F1F5F9"
+                          fontSize="4.2"
+                          opacity="0.7"
                           className="font-display font-bold"
                           style={{
                             paintOrder: 'stroke',
@@ -1104,7 +1278,7 @@ export function LiveMatchView({
                             <circle
                               cx={c.x}
                               cy={c.y}
-                              r="0.55"
+                              r="0.5"
                               fill={
                                 c.group === 'Atk'
                                   ? '#FF4655'
@@ -1117,13 +1291,13 @@ export function LiveMatchView({
                               x={c.x}
                               y={c.y - 1.1}
                               textAnchor="middle"
-                              fill="#F1F5F9"
-                              fontSize="1.65"
+                              fill="#CBD5E1"
+                              fontSize="1.55"
                               className="font-display font-semibold"
                               style={{
                                 paintOrder: 'stroke',
                                 stroke: 'rgba(11, 14, 20, 0.94)',
-                                strokeWidth: '0.55',
+                                strokeWidth: '0.5',
                                 strokeLinejoin: 'round',
                                 ...counterRotateSvg(c.x, c.y),
                               }}
@@ -1133,184 +1307,78 @@ export function LiveMatchView({
                           </g>
                         ))}
 
-                    {boardElements.strokes.map((st) => {
-                      if (st.points.length < 2) return null;
-                      const ptsStr = st.points.map((p) => `${p.x},${p.y}`).join(' ');
-                      const last = st.points[st.points.length - 1];
-                      const prev = st.points[st.points.length - 2];
-                      const angle = Math.atan2(last.y - prev.y, last.x - prev.x);
-                      const headSize = 2.0;
-                      const arrowPts = `${last.x},${last.y} ${
-                        last.x - headSize * Math.cos(angle - Math.PI / 6)
-                      },${last.y - headSize * Math.sin(angle - Math.PI / 6)} ${
-                        last.x - headSize * Math.cos(angle + Math.PI / 6)
-                      },${last.y - headSize * Math.sin(angle + Math.PI / 6)}`;
+                    {/* Danger Zones (Red) and Target Zones (Green) */}
+                    {zones.map((z) => {
+                      const isDanger = z.kind === 'danger';
+                      const isSelected = activeZoneId === z.id;
+                      const strokeColor = isDanger ? '#FF4655' : '#34D399';
                       return (
-                        <g key={st.id}>
-                          <polyline
-                            points={ptsStr}
+                        <g key={z.id}>
+                          <circle
+                            cx={z.x}
+                            cy={z.y}
+                            r={z.radius}
+                            fill={isDanger ? 'url(#lm-danger-grad)' : 'url(#lm-target-grad)'}
+                            stroke={strokeColor}
+                            strokeWidth={isSelected ? '0.9' : '0.55'}
+                            strokeDasharray={isDanger ? '2.2 1.2' : undefined}
+                            opacity={isSelected ? 1 : 0.9}
+                          />
+                          <circle
+                            cx={z.x}
+                            cy={z.y}
+                            r={z.radius * 0.45}
                             fill="none"
-                            stroke="#0B0E14"
-                            strokeWidth="1.45"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
+                            stroke={strokeColor}
+                            strokeWidth="0.35"
                             opacity="0.7"
                           />
-                          <polyline
-                            points={ptsStr}
-                            fill="none"
-                            stroke={st.color}
-                            strokeWidth="0.9"
-                            strokeDasharray="2.1 1.1"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            className="animate-route-dash"
-                          />
-                          <circle cx={st.points[0].x} cy={st.points[0].y} r="0.9" fill={st.color} />
-                          <polygon points={arrowPts} fill={st.color} />
                         </g>
                       );
                     })}
-
-                    {boardElements.markers
-                      .filter((m) => m.kind === 'smoke')
-                      .map((m) => {
-                        smokeNumber += 1;
-                        return (
-                          <g key={m.id}>
-                            <circle
-                              cx={m.x}
-                              cy={m.y}
-                              r="4"
-                              fill="url(#lm-smoke-grad)"
-                              stroke="#A855F7"
-                              strokeWidth="0.4"
-                            />
-                            <text
-                              x={m.x}
-                              y={m.y}
-                              textAnchor="middle"
-                              dominantBaseline="central"
-                              fill="#FFFFFF"
-                              fontSize="2.4"
-                              className="font-display font-bold"
-                              style={counterRotateSvg(m.x, m.y)}
-                            >
-                              {smokeNumber}
-                            </text>
-                          </g>
-                        );
-                      })}
                   </svg>
 
-                  {/* Position Circles & Tactical Skill Markers */}
-                  {boardElements.markers
-                    .filter((m) => m.kind !== 'smoke')
-                    .map((m) => {
-                      const ag = m.agentId ? agentById.get(m.agentId) : undefined;
-                      if (m.kind === 'position') {
-                        const toneRing: Record<
-                          NonNullable<BoardMarker['roleTone']>,
-                          { border: string; ring: string; badge: string }
-                        > = {
-                          attack: {
-                            border: 'border-[#FF4655]',
-                            ring: 'ring-[#FF4655]/45',
-                            badge: 'border-[#FF4655]/70 text-[#FECDD3]',
-                          },
-                          defense: {
-                            border: 'border-[#22D3EE]',
-                            ring: 'ring-[#22D3EE]/45',
-                            badge: 'border-[#22D3EE]/70 text-[#A5F3FC]',
-                          },
-                          lurk: {
-                            border: 'border-[#FBBF24]',
-                            ring: 'ring-[#FBBF24]/45',
-                            badge: 'border-[#FBBF24]/70 text-[#FDE68A]',
-                          },
-                          warning: {
-                            border: 'border-[#FB923C]',
-                            ring: 'ring-[#FB923C]/50',
-                            badge: 'border-[#FB923C]/70 text-[#FED7AA]',
-                          },
-                        };
-                        const tone =
-                          toneRing[
-                            m.roleTone ?? (matchState.side === 'attack' ? 'attack' : 'defense')
-                          ];
-                        const isFocused = focusedSlot !== null && m.slotNumber === focusedSlot;
-
-                        return (
-                          <div
-                            key={m.id}
-                            style={{ left: `${m.x}%`, top: `${m.y}%`, ...counterRotateHtml }}
-                            className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
-                          >
-                            <div
-                              className={`flex h-7 w-7 items-center justify-center overflow-hidden rounded-full border-2 bg-[#0B0E14]/95 ring-2 ring-offset-1 ring-offset-[#0B0E14] shadow-lg transition-transform ${tone.border} ${
-                                isFocused ? 'scale-125 ring-white' : tone.ring
-                              }`}
-                            >
-                              {ag?.icon ? (
-                                <img
-                                  src={ag.icon}
-                                  alt={ag.name}
-                                  referrerPolicy="no-referrer"
-                                  className="h-full w-full object-cover"
-                                />
-                              ) : (
-                                <span className="font-mono-tabular text-xs font-bold text-white">
-                                  {m.slotNumber ?? '•'}
-                                </span>
-                              )}
-                            </div>
-                            {m.label && (
-                              <span
-                                className={`mt-1 whitespace-nowrap border bg-[#0B0E14]/95 px-1.5 py-0.5 text-[9px] font-semibold leading-none shadow ${tone.badge}`}
-                              >
-                                {m.label}
-                              </span>
-                            )}
-                          </div>
-                        );
-                      }
-
-                      const iconCfg: Record<
-                        string,
-                        { Icon: typeof Flame; color: string; ring: string }
-                      > = {
-                        flash: { Icon: Sparkles, color: 'text-[#FBBF24]', ring: 'border-[#FBBF24]' },
-                        recon: { Icon: Radar, color: 'text-[#FACC15]', ring: 'border-[#FACC15]' },
-                        molly: { Icon: Flame, color: 'text-[#FB7185]', ring: 'border-[#FB7185]' },
-                        wall: { Icon: Shield, color: 'text-[#38BDF8]', ring: 'border-[#38BDF8]' },
-                        spike: { Icon: Bomb, color: 'text-[#FF4655]', ring: 'border-[#FF4655]' },
-                        pin: { Icon: MapPin, color: 'text-[#F1F5F9]', ring: 'border-[#94A3B8]' },
-                      };
-                      const cfg = iconCfg[m.kind] ?? iconCfg.pin;
-                      const Icon = cfg.Icon;
-
-                      return (
-                        <div
-                          key={m.id}
-                          style={{ left: `${m.x}%`, top: `${m.y}%`, ...counterRotateHtml }}
-                          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
+                  {/* Zone Badges Overlay */}
+                  {zones.map((z) => {
+                    const isDanger = z.kind === 'danger';
+                    const isSelected = activeZoneId === z.id;
+                    return (
+                      <button
+                        key={`badge-${z.id}`}
+                        type="button"
+                        onClick={() => setActiveZoneId((prev) => (prev === z.id ? null : z.id))}
+                        style={{ left: `${z.x}%`, top: `${z.y}%`, ...counterRotateHtml }}
+                        className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center focus:outline-none"
+                      >
+                        <span
+                          className={`flex h-6 w-6 items-center justify-center rounded-full border-2 bg-[#0B0E14]/95 shadow-lg transition-transform ${
+                            isDanger
+                              ? 'border-[#FF4655] text-[#FF4655]'
+                              : 'border-[#34D399] text-[#34D399]'
+                          } ${isSelected ? 'scale-125 ring-2 ring-white' : ''}`}
                         >
-                          <div
-                            className={`flex h-6 w-6 items-center justify-center rounded-full border bg-[#111620]/95 shadow ${cfg.ring}`}
-                          >
-                            <Icon className={`h-3.5 w-3.5 ${cfg.color}`} />
-                          </div>
-                          {m.label && (
-                            <span className="mt-0.5 whitespace-nowrap border border-[#263145] bg-[#0B0E14]/95 px-1 py-0 text-[9px] font-medium text-[#F1F5F9]">
-                              {m.label}
-                            </span>
+                          {isDanger ? (
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                          ) : (
+                            <Target className="h-3.5 w-3.5" />
                           )}
-                        </div>
-                      );
-                    })}
+                        </span>
+                        <span
+                          className={`mt-1 whitespace-nowrap border bg-[#0B0E14]/95 px-1.5 py-0.5 text-[10px] font-semibold leading-none shadow ${
+                            isDanger
+                              ? 'border-[#FF4655]/80 text-[#FECDD3]'
+                              : 'border-[#34D399]/80 text-[#A7F3D0]'
+                          }`}
+                        >
+                          {z.label}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
+              {/* Compass & 90deg rotate */}
               <div className="absolute right-2 top-2 z-20 flex items-center gap-1.5">
                 <div
                   className="pointer-events-none flex items-center gap-1.5 border border-[#263145] bg-[#0B0E14]/85 px-2 py-1 font-mono-tabular text-[10px] text-[#94A3B8]"
@@ -1335,9 +1403,9 @@ export function LiveMatchView({
                 <button
                   type="button"
                   onClick={rotateManually}
-                  title="หมุนแผนที่ 90° (สลับฝั่งเพื่อรีเซ็ตมุมอัตโนมัติ)"
+                  title="หมุนแผนที่ 90°"
                   aria-label="หมุนแผนที่ 90 องศา"
-                  className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4655] ${
+                  className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-medium transition-colors ${
                     manualQuarterTurns !== 0
                       ? 'border-[#FF4655] bg-[#FF4655]/20 text-white'
                       : 'border-[#263145] bg-[#0B0E14]/85 text-[#CBD5E1] hover:border-[#475569] hover:text-white'
@@ -1347,106 +1415,131 @@ export function LiveMatchView({
                   90°
                 </button>
               </div>
-            </div>
-          </div>
 
-          {/* Per-Agent Coach Commands + Enemy Warnings */}
-          <div className="grid grid-cols-1 gap-4 p-4 xl:grid-cols-2">
-            {/* Box 1: AI Coach Per-Agent Commands */}
-            <div className="space-y-2.5 border border-[#263145] bg-[#111620] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display text-xs font-bold uppercase tracking-wider text-[#22D3EE]">
-                  คำสั่งโค้ชแยกตาม Agent
-                </h3>
-                <span className="font-mono-tabular text-[11px] font-semibold text-[#FBBF24]">
-                  {activeEconomyMeta.label}
-                </span>
-              </div>
-
-              {coachLoading ? (
-                <div className="flex min-h-[200px] flex-col items-center justify-center gap-2 border border-dashed border-[#263145] bg-[#0B0E14]/60 p-4 text-center">
-                  <Loader2 className="h-5 w-5 animate-spin text-[#22D3EE]" />
-                  <p className="text-xs font-semibold text-[#CBD5E1]">
-                    กำลังคำนวณแผนแก้เกมและพิกัดบน {activeMap.name}...
-                  </p>
-                </div>
-              ) : coachPlan ? (
-                <>
-                  <div className="border border-[#263145] bg-[#171E2B] px-3 py-2">
-                    <div className="text-xs font-bold text-[#34D399]">
-                      {coachPlan.strategyName}
-                    </div>
-                    <div className="mt-0.5 text-[11px] leading-relaxed text-[#E2E8F0]">
-                      {coachPlan.headline}
-                    </div>
-                  </div>
-
-                  <ol className="space-y-2">
-                    {coachPlan.agentOrders.map((order, idx) => {
-                      const slotIdx = Math.max(0, Math.min(4, (order.slot || idx + 1) - 1));
-                      const agId = order.agentId ?? matchState.ourTeam[slotIdx];
-                      const ag = agId ? agentById.get(agId) : undefined;
-                      const isFocused = focusedSlot === (order.slot || idx + 1);
-
-                      return (
-                        <li key={`${order.slot}-${order.agentName}-${idx}`}>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setFocusedSlot((prev) =>
-                                prev === (order.slot || idx + 1) ? null : order.slot || idx + 1
-                              )
-                            }
-                            className={`flex w-full items-start gap-2.5 border p-2.5 text-left transition-colors ${
-                              isFocused
-                                ? 'border-[#22D3EE] bg-[#22D3EE]/10'
-                                : 'border-[#263145] bg-[#171E2B] hover:border-[#475569]'
-                            }`}
-                          >
-                            {ag ? (
-                              <AgentAvatar agent={ag} size="xs" />
-                            ) : (
-                              <span className="flex h-6 w-6 shrink-0 items-center justify-center bg-[#FF4655] font-mono-tabular text-xs font-bold text-white">
-                                {order.slot || idx + 1}
-                              </span>
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center justify-between gap-1">
-                                <span className="font-display text-xs font-bold uppercase text-[#F1F5F9]">
-                                  {order.agentName}
-                                </span>
-                                <span className="font-mono-tabular text-[10px] text-[#94A3B8]">
-                                  {order.callout} · ({Math.round(order.x)}, {Math.round(order.y)})
-                                </span>
-                              </div>
-                              <p className="mt-0.5 text-[11px] leading-relaxed text-[#E2E8F0]">
-                                {order.command}
-                              </p>
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ol>
-                </>
-              ) : (
-                <div className="flex min-h-[200px] flex-col items-center justify-center border border-dashed border-[#263145] bg-[#0B0E14]/60 p-4 text-center">
-                  <p className="text-sm font-semibold text-[#CBD5E1]">
-                    พร้อมปรึกษา AI Coach ช่วง Buy Phase
-                  </p>
-                  <p className="mt-1 text-xs leading-relaxed text-[#64748B]">
-                    กด Tag ด่วนหรือเล่าสถานการณ์ตรงกลาง แล้วกด &ldquo;ขอคำสั่งแก้เกม&rdquo; เพื่อรับคำสั่งแยกตาม Agent และอัปเดตจุดยืนบนแผนที่ 2D
-                  </p>
+              {/* Buy Phase Zero-Second Banner */}
+              {buySecondsLeft === 0 && (
+                <div className="pointer-events-none absolute bottom-2 left-1/2 z-20 -translate-x-1/2 border border-[#FF4655] bg-[#0B0E14]/95 px-3 py-1 text-[11px] font-bold text-[#FECDD3] shadow-lg whitespace-nowrap">
+                  หมดเวลา Buy Phase — ใช้ปุ่ม Mid-Round Pivot ด้านซ้ายได้ทันที
                 </div>
               )}
             </div>
 
-            {/* Box 2: Enemy Agent Specific Counter Warnings */}
-            <div className="space-y-2.5 border border-[#263145] bg-[#111620] p-3.5">
+            {/* Map Legend & Zone Selector Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#263145] bg-[#0B0E14] px-4 py-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="flex items-center gap-1.5 font-medium text-[#FECDD3]">
+                  <span className="inline-block h-2.5 w-2.5 border border-[#FF4655] bg-[#FF4655]/35" />
+                  Danger Zone (สีแดง) · จุดศัตรูชอบดัก/ดัน
+                </span>
+                <span className="flex items-center gap-1.5 font-medium text-[#A7F3D0]">
+                  <span className="inline-block h-2.5 w-2.5 border border-[#34D399] bg-[#34D399]/35" />
+                  Target Zone (สีเขียว) · ช่องโหว่ที่ควรเจาะเข้า
+                </span>
+              </div>
+
+              {activeZoneId && (
+                <span className="text-[#CBD5E1]">
+                  {zones.find((z) => z.id === activeZoneId)?.detail}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 5-Second Coach Readout + IGL Voice Callout + Enemy Counter Tips */}
+          <div className="space-y-4 p-4">
+            {coachLoading ? (
+              <div className="flex min-h-[200px] flex-col items-center justify-center gap-2 border border-dashed border-[#263145] bg-[#111620] p-6 text-center">
+                <Loader2 className="h-5 w-5 animate-spin text-[#22D3EE]" />
+                <p className="text-xs font-semibold text-[#CBD5E1]">
+                  กำลังสรุปแผนแก้เกม 30 วิ สำหรับ {activeMap.name}...
+                </p>
+              </div>
+            ) : coachPlan ? (
+              <>
+                {/* 1. IGL Voice Callout Script Box */}
+                <div className="border border-[#22D3EE]/50 bg-[#111620] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Mic className="h-4 w-4 text-[#22D3EE]" />
+                      <h3 className="font-display text-xs font-bold uppercase tracking-wider text-[#22D3EE]">
+                        สคริปต์สั่งเพื่อนร่วมทีม (IGL Voice Callout)
+                      </h3>
+                      <span className="text-[11px] text-[#94A3B8]">
+                        · {MOMENTUM_META[coachPlan.momentum].label}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyVoiceScript()}
+                      className="flex items-center gap-1.5 border border-[#263145] bg-[#171E2B] px-2.5 py-1 text-[11px] font-semibold text-[#E2E8F0] transition-colors hover:border-[#22D3EE] hover:text-white whitespace-nowrap"
+                    >
+                      {copiedVoice ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#34D399]" />
+                          <span className="text-[#34D399]">คัดลอกแล้ว</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>คัดลอกคำพูด</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <p className="mt-2.5 text-sm font-semibold leading-relaxed text-[#F8FAFC] sm:text-[15px]">
+                    &ldquo;{coachPlan.iglVoiceCallout}&rdquo;
+                  </p>
+                </div>
+
+                {/* 2. 5-Second 3-Part Counter Brief */}
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="border border-[#FF4655]/45 bg-[#111620] p-3.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#FCA5A5]">
+                      1. จุดอ่อนศัตรู (Enemy Habit)
+                    </div>
+                    <p className="mt-1.5 text-xs leading-relaxed text-[#F1F5F9]">
+                      {coachPlan.enemyHabit}
+                    </p>
+                  </div>
+
+                  <div className="border border-[#22D3EE]/45 bg-[#111620] p-3.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#67E8F9]">
+                      2. สิ่งที่ทีมเราต้องเปลี่ยนรอบนี้
+                    </div>
+                    <p className="mt-1.5 text-xs leading-relaxed text-[#F1F5F9]">
+                      {coachPlan.keyAdjustment}
+                    </p>
+                  </div>
+
+                  <div className="border border-[#34D399]/45 bg-[#111620] p-3.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#6EE7B7]">
+                      3. เงื่อนไขชนะรอบนี้ (Win Condition)
+                    </div>
+                    <p className="mt-1.5 text-xs leading-relaxed text-[#F1F5F9]">
+                      {coachPlan.winCondition}
+                    </p>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="flex min-h-[190px] flex-col items-center justify-center border border-dashed border-[#263145] bg-[#111620]/70 p-6 text-center">
+                <p className="font-display text-sm font-bold text-[#F1F5F9]">
+                  พร้อมสรุปแผนแก้เกมด่วน 30 วินาที
+                </p>
+                <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#94A3B8]">
+                  เลือกโมเมนตัมเกมด้านซ้าย กด Tag พฤติกรรมศัตรูตรงกลาง แล้วกด &ldquo;สร้างแผนแก้เกม 30 วิ&rdquo; เพื่อรับสคริปต์สั่งเพื่อนออกไมค์ แผนย่อ 3 ส่วน และโซนอันตราย/ช่องโหว่บนแผนที่ 2D
+                </p>
+              </div>
+            )}
+
+            {/* Enemy Agent Specific Counter Warnings */}
+            <div className="border border-[#263145] bg-[#111620] p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#FB923C]">
                   <AlertTriangle className="h-3.5 w-3.5" />
-                  คำเตือนแก้ทางตัวละครศัตรู
+                  ข้อควรระวังสกิลตัวละครศัตรู
                 </h3>
                 <span className="font-mono-tabular text-[11px] text-[#94A3B8]">
                   {enemyCounters.length}/5 ตัว
@@ -1454,16 +1547,11 @@ export function LiveMatchView({
               </div>
 
               {enemyCounters.length === 0 ? (
-                <div className="flex min-h-[200px] flex-col items-center justify-center border border-dashed border-[#263145] bg-[#0B0E14]/60 p-4 text-center">
-                  <p className="text-sm font-semibold text-[#CBD5E1]">
-                    ยังไม่ได้เลือกตัวละครศัตรู
-                  </p>
-                  <p className="mt-1 text-xs text-[#64748B]">
-                    เลือกตัวละครศัตรูทางฝั่งซ้าย เพื่อรับคำเตือนรับมือสกิลเฉพาะตัวทันที
-                  </p>
-                </div>
+                <p className="mt-2 text-xs text-[#64748B]">
+                  เลือก Agent ศัตรูทางซ้ายเพื่อดูคำเตือนรับมือสกิลเฉพาะตัวแบบเร็ว
+                </p>
               ) : (
-                <ul className="space-y-2">
+                <ul className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-2">
                   {enemyCounters.map((item) => (
                     <li
                       key={item.agent.id}
