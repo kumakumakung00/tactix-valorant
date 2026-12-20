@@ -719,7 +719,7 @@ export default function App() {
               </button>
             </div>
           </div>
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div className="min-h-0 flex-1 flex flex-col overflow-hidden">
             {finderMode === 'sens' ? <SensFinderView /> : <VisualColorTestView />}
           </div>
         </div>

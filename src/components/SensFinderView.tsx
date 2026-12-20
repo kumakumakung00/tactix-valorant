@@ -200,6 +200,7 @@ export function SensFinderView() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const gameAreaRef = useRef<HTMLDivElement | null>(null);
+  const resultSectionRef = useRef<HTMLElement | null>(null);
   const arenaWrapRef = useRef<HTMLDivElement | null>(null);
   const [arenaSize, setArenaSize] = useState({ w: DEFAULT_ARENA_W, h: DEFAULT_ARENA_H });
   const arenaSizeRef = useRef({ w: DEFAULT_ARENA_W, h: DEFAULT_ARENA_H });
@@ -604,9 +605,15 @@ export function SensFinderView() {
     finalizeRecoilMetrics();
     setMicroPeeksTotal(microPeeksTotalRef.current);
 
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
+    document.body.style.overflow = '';
+    document.documentElement.style.overflow = '';
+    document.body.style.cursor = '';
     setFullscreenState('none');
     setWaitingToStartStage(false);
 
@@ -694,9 +701,15 @@ export function SensFinderView() {
     }
     runningRef.current = false;
     recoilIsFiringRef.current = false;
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
+    document.body.style.overflow = '';
+    document.documentElement.style.overflow = '';
+    document.body.style.cursor = '';
     setFullscreenState('none');
     setWaitingToStartStage(false);
     setRunning(false);
@@ -1606,6 +1619,18 @@ export function SensFinderView() {
   useEffect(() => {
     if (phase !== 'result') return;
 
+    // ปลดล็อกเมาส์ / Fullscreen / Scroll และเลื่อนลงไปยังส่วนแสดงผลลัพธ์อัตโนมัติ
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    document.body.style.overflow = '';
+    document.documentElement.style.overflow = '';
+    document.body.style.cursor = '';
+
+    const scrollTimer = window.setTimeout(() => {
+      resultSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+
     const initialAnalysis = generateAlgorithmicAnalysis(stats);
     setAiResult(initialAnalysis);
 
@@ -1628,6 +1653,7 @@ export function SensFinderView() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(scrollTimer);
     };
   }, [phase, stats]);
 
@@ -2181,7 +2207,10 @@ export function SensFinderView() {
 
         {/* ขั้นตอน 3: สรุปผลลัพธ์และวิเคราะห์โดย AI */}
         {phase === 'result' && (
-          <section className="space-y-4 border border-[#FBBF24]/50 bg-[#111620] p-4 lg:p-5">
+          <section
+            ref={resultSectionRef}
+            className="space-y-4 border border-[#FBBF24]/50 bg-[#111620] p-4 lg:p-5 scroll-mt-4"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263145] pb-3">
               <div>
                 <div className="flex items-center gap-2">
